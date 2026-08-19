@@ -1,9 +1,13 @@
 ---
-status: idea
-progress: 0
+status: active
+progress: 70
 ---
 
 # Notebook Web
+
+A self-hosted Jupyter notebook gallery. Browse a catalog, preview rendered notebooks, and click Launch to run cells in the browser — no JupyterLab, no Binder. Each session spins up a Kubernetes pod from a repo2docker pre-built image, and a FastAPI app proxies kernel WebSocket traffic to a fully custom browser-side renderer.
+
+Core gallery, session pods, the WS kernel proxy, custom rendering, and in-cluster image builds are working end to end. Remaining work is mostly hardening: auth, per-session resource limits, idle cleanup, and tests.
 
 <!--
 IdeaBRD parses this file. It is the source of truth for this idea's tile:
@@ -47,3 +51,22 @@ HTML comments are stripped on read, so this block never reaches the board.
 -->
 
 ## Todos
+
+- [x] Initial notebook-gallery implementation (FastAPI app, gallery UI, session pods)
+- [x] Custom browser-side notebook rendering (CodeMirror editors, marked.js, renderers.js)
+- [x] WebSocket kernel proxy (browser to in-pod Jupyter kernel)
+- [x] Auto-discover notebooks from directory paths in the catalog
+- [x] Dependency support via requirements.txt and conda environment.yml
+- [x] repo2docker pre-built session images built in-cluster on startup
+- [x] Cache build results in a ConfigMap to skip unnecessary rebuilds
+- [x] Auto-set new session images to public on push to ghcr.io
+- [x] Pre-pull session images after build to warm the node cache
+- [x] Persist notebook cache via PVC to survive pod restarts
+- [x] Support fetching Jinja template overrides from URLs
+- [x] Thumbnail preview images on notebook cards
+- [x] Resume in-progress sessions across page reloads
+- [ ] Add authentication / access control in front of the gallery and sessions
+- [ ] Enforce per-session CPU/memory resource limits and quotas
+- [ ] Reap idle session pods automatically after a timeout
+- [ ] Add automated tests and expand CI validation beyond chart linting
+- [ ] Document configuration and deployment beyond the README quickstart
