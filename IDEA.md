@@ -66,6 +66,15 @@ HTML comments are stripped on read, so this block never reaches the board.
 - [x] Thumbnail preview images on notebook cards
 - [x] Resume in-progress sessions across page reloads
 - [ ] Add authentication / access control in front of the gallery and sessions
+- [ ] Keep the public site off until the security items here are done: today anyone can start a session and run code in the cluster
+- [ ] Tie each session to the visitor who started it: /api/sessions lists every session ID, so anyone can join or delete another visitor's session
+- [ ] Add a NetworkPolicy for session pods: allow DNS and public internet only, and block the cluster, the home LAN and the Kubernetes API
+- [ ] Allow only the gallery to reach session pods on port 8888, because their Jupyter server runs with no token, password or XSRF check
+- [ ] Harden session pods: non-root, no privilege escalation, drop capabilities, seccomp RuntimeDefault, no service account token
+- [ ] Replace the always-on privileged BuildKit service with builds in CI or rootless BuildKit, and block session pods from reaching it on port 1234
+- [ ] Limit the gallery's Role to the one secret it needs: it can read every secret in the namespace, including the OpenBao token
+- [ ] Rate-limit session starts per visitor and lower maxSessions from 20 to suit the cluster
+- [ ] Pin jupyter/minimal-notebook and alpine/git to fixed versions instead of latest
 - [ ] Enforce per-session CPU/memory resource limits and quotas
 - [ ] Reap idle session pods automatically after a timeout
 - [ ] Add automated tests and expand CI validation beyond chart linting
