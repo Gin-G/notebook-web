@@ -2,7 +2,7 @@ apiVersion: v2
 name: notebook-gallery
 description: Kubernetes-native interactive notebook gallery with custom rendered frontend
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
 keywords:
   - jupyter
@@ -12,9 +12,3 @@ keywords:
 maintainers:
   - name: notebook-gallery
 home: https://github.com/org/notebook-gallery
-
-dependencies:
-  - name: buildkit-service
-    version: "1.4.0"
-    repository: https://andrcuns.github.io/charts
-    condition: build.enabled

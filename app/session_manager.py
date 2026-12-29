@@ -1,39 +1,64 @@
-"""Kubernetes pod lifecycle management for per-session Jupyter kernels."""
+"""Lifecycle of the per-visitor pods that run notebooks.
+
+A session only ever runs the cells of its own notebook: the code is read from
+the gallery's copy of the repo when the session starts, and the browser can
+only ask for a cell by number (see kernel_proxy.py).
+"""
 from __future__ import annotations
 
 import asyncio
 import logging
+import posixpath
+import secrets
 import time
 import uuid
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Deque, Dict, List, Optional
 
 import aiohttp
 from kubernetes import client as k8s, config as k8s_config
 
 from .config import AppConfig, NotebookEntry
-from .notebook_fetcher import find_env_file
+from .images import session_image
+from .notebook_fetcher import get_notebook_json, notebook_commit, notebook_digest
 
 log = logging.getLogger(__name__)
 
-MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
-MANAGED_BY_VALUE = "notebook-gallery"
+# The chart's NetworkPolicy selects session pods by this label.
+SESSION_LABEL = "notebook-gallery/role"
+SESSION_VALUE = "session"
+JUPYTER_PORT = 8888
+WORK_DIR = "/work"
+REPO_DIR = f"{WORK_DIR}/repo"
+
+# Clones one exact commit. Values arrive as environment variables, so nothing
+# from the catalog is ever parsed by the shell.
+FETCH_SCRIPT = """
+set -e
+git init -q "$DEST"
+cd "$DEST"
+git remote add origin "$REPO"
+git fetch -q --depth=1 origin "$COMMIT"
+git checkout -q FETCH_HEAD
+"""
 
 
-def _conda_env_name(env_file) -> str:
-    """Return the conda env name from an environment.yml, or 'base' as fallback."""
-    if env_file and env_file.suffix in (".yml", ".yaml"):
-        try:
-            import yaml
-            with open(env_file) as f:
-                data = yaml.safe_load(f)
-            name = (data or {}).get("name", "")
-            if name:
-                return name
-        except Exception:
-            pass
-    return "base"
+class SessionLimitError(RuntimeError):
+    """The visitor or the gallery is at a limit; the message is shown to them."""
+
+
+class NotebookUnavailable(RuntimeError):
+    """The notebook hasn't been fetched yet."""
+
+
+class NotebookChanged(RuntimeError):
+    """The visitor's page shows an older version of the notebook."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @dataclass
@@ -42,11 +67,27 @@ class Session:
     notebook_id: str
     notebook_name: str
     pod_name: str
+    owner: str = ""        # the visitor's cookie; never sent to anyone else
+    client_ip: str = ""
+    notebook_digest: str = ""
+    working_dir: str = ""  # the notebook's folder within the repo
+    # Code by cell number. The only code this session will ever run.
+    code_cells: Dict[int, str] = field(default_factory=dict)
+    jupyter_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     pod_ip: str = ""
     kernel_id: str = ""
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    last_activity: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=_now)
+    last_activity: datetime = field(default_factory=_now)
     status: str = "pending"  # pending | starting | running | error | terminating
+    error: str = ""          # shown to the visitor
+
+    @property
+    def active(self) -> bool:
+        return self.status in ("pending", "starting", "running")
+
+    @property
+    def auth_headers(self) -> Dict[str, str]:
+        return {"Authorization": f"token {self.jupyter_token}"}
 
 
 class SessionManager:
@@ -54,8 +95,8 @@ class SessionManager:
         self.config = config
         self._sessions: Dict[str, Session] = {}
         self._lock = asyncio.Lock()
+        self._starts: Dict[str, Deque[float]] = defaultdict(deque)
         self._k8s_api: Optional[k8s.CoreV1Api] = None
-        self.build_mgr = None  # set by main.py after startup
 
     # ── Kubernetes client ──────────────────────────────────────────────────
 
@@ -73,149 +114,161 @@ class SessionManager:
 
     # ── Pod spec ──────────────────────────────────────────────────────────
 
-    def _pod_spec(self, session_id: str, notebook: NotebookEntry) -> k8s.V1Pod:
-        import re
+    def _image_for(self, notebook: NotebookEntry) -> str:
+        if notebook.image:
+            return notebook.image
+        if self.config.sessionImages.repository:
+            return session_image(self.config.sessionImages.repository, notebook.repo, notebook.ref)
+        return self.config.sessionDefaults.image
+
+    def _pod_spec(self, session: Session, notebook: NotebookEntry, commit: str) -> k8s.V1Pod:
         sd = self.config.sessionDefaults
         res = notebook.resources or sd.resources
-
-        pod_name = f"nb-{session_id[:8]}"
-
-        def _label_safe(value: str, max_len: int = 63) -> str:
-            slug = re.sub(r"[^A-Za-z0-9_.-]", "-", value).strip("-")
-            return slug[:max_len].rstrip("-")
-
-        # Pre-built image from build manager / values.yaml, or fall back to default
-        jupyter_image = notebook.image or sd.image
-        using_prebuilt = jupyter_image != sd.image
-        pull_secrets = (
-            [k8s.V1LocalObjectReference(name=self.config.build.pullSecretName)]
-            if self.config.build.pullSecretName and using_prebuilt
-            else []
+        env = lambda **kv: [k8s.V1EnvVar(name=k, value=v) for k, v in kv.items()]
+        work = k8s.V1VolumeMount(name="work", mount_path=WORK_DIR)
+        locked_down = k8s.V1SecurityContext(
+            allow_privilege_escalation=False,
+            capabilities=k8s.V1Capabilities(drop=["ALL"]),
         )
-
-        # For pre-built repo2docker images, ENV_NAME is already baked into the
-        # image — overriding it would activate the wrong conda env. For the
-        # fallback base image, read the name from the repo's environment.yml so
-        # at least the right env name is communicated (packages still won't be
-        # present, but activation won't mask it). Fall back to "base".
-        if using_prebuilt:
-            env_vars = []
-        else:
-            env_name = _conda_env_name(find_env_file(notebook, self.config.cacheDir))
-            env_vars = [k8s.V1EnvVar(name="ENV_NAME", value=env_name)]
-
-        # Fetch the notebook file from git into /notebook
-        fetch_cmd = (
-            "git clone --depth=1 --single-branch"
-            f" --branch {notebook.ref}"
-            f" {notebook.repo} /tmp/repo"
-            " && mkdir -p /notebook"
-            f" && cp /tmp/repo/{notebook.path} /notebook/notebook.ipynb"
-        )
-
-        init_containers = [
-            k8s.V1Container(
-                name="notebook-fetcher",
-                image="alpine/git:latest",
-                command=["sh", "-c", fetch_cmd],
-                volume_mounts=[k8s.V1VolumeMount(name="notebook-data", mount_path="/notebook")],
-            )
-        ]
 
         return k8s.V1Pod(
             metadata=k8s.V1ObjectMeta(
-                name=pod_name,
+                name=session.pod_name,
                 namespace=self._ns(),
-                labels={
-                    MANAGED_BY_LABEL: MANAGED_BY_VALUE,
-                    "session-id": session_id,
-                    "notebook-id": _label_safe(notebook.id),
-                    "notebook-name": _label_safe(notebook.name),
-                },
+                labels={SESSION_LABEL: SESSION_VALUE, "session-id": session.session_id},
+                annotations={"notebook-gallery/notebook": notebook.id},
             ),
             spec=k8s.V1PodSpec(
                 restart_policy="Never",
-                image_pull_secrets=pull_secrets or None,
-                init_containers=init_containers,
+                # Kubernetes ends the pod even if the gallery has forgotten it.
+                active_deadline_seconds=sd.maxLifetimeMinutes * 60 + sd.kernelStartupTimeoutSeconds,
+                automount_service_account_token=False,
+                enable_service_links=False,
+                node_selector=sd.nodeSelector or None,
+                security_context=k8s.V1PodSecurityContext(
+                    run_as_non_root=True,
+                    run_as_user=1000,
+                    fs_group=1000,
+                    seccomp_profile=k8s.V1SeccompProfile(type="RuntimeDefault"),
+                ),
+                init_containers=[
+                    k8s.V1Container(
+                        name="fetch-notebook",
+                        image=sd.gitImage,
+                        command=["sh", "-c", FETCH_SCRIPT],
+                        env=env(HOME="/tmp", REPO=notebook.repo, COMMIT=commit, DEST=REPO_DIR),
+                        security_context=locked_down,
+                        resources=k8s.V1ResourceRequirements(
+                            limits={"cpu": "1", "memory": "512Mi"},
+                            requests={"cpu": "50m", "memory": "64Mi"},
+                        ),
+                        volume_mounts=[work],
+                    )
+                ],
                 containers=[
                     k8s.V1Container(
                         name="jupyter",
-                        image=jupyter_image,
+                        image=self._image_for(notebook),
+                        # Tags follow a branch, so check for a newer build.
+                        image_pull_policy="Always",
                         command=[
                             "jupyter",
                             "server",
-                            "--ServerApp.token=",
-                            "--ServerApp.password=",
-                            "--ServerApp.allow_origin=*",
-                            "--ServerApp.disable_check_xsrf=True",
                             "--no-browser",
                             "--ip=0.0.0.0",
-                            "--port=8888",
-                            "--ServerApp.root_dir=/notebook",
+                            f"--port={JUPYTER_PORT}",
+                            f"--ServerApp.root_dir={REPO_DIR}",
+                            "--ServerApp.terminals_enabled=False",
                         ],
-                        env=env_vars or None,
-                        ports=[k8s.V1ContainerPort(container_port=8888, name="http")],
+                        env=env(JUPYTER_TOKEN=session.jupyter_token),
+                        ports=[k8s.V1ContainerPort(container_port=JUPYTER_PORT, name="http")],
+                        security_context=locked_down,
                         resources=k8s.V1ResourceRequirements(
-                            limits={"cpu": res.limits.cpu, "memory": res.limits.memory},
+                            limits={
+                                "cpu": res.limits.cpu,
+                                "memory": res.limits.memory,
+                                "ephemeral-storage": res.limits.ephemeralStorage,
+                            },
                             requests={"cpu": res.requests.cpu, "memory": res.requests.memory},
                         ),
-                        volume_mounts=[
-                            k8s.V1VolumeMount(name="notebook-data", mount_path="/notebook")
-                        ],
+                        volume_mounts=[work],
                     )
                 ],
                 volumes=[
                     k8s.V1Volume(
-                        name="notebook-data",
-                        empty_dir=k8s.V1EmptyDirVolumeSource(),
+                        name="work",
+                        empty_dir=k8s.V1EmptyDirVolumeSource(size_limit=res.limits.ephemeralStorage),
                     )
                 ],
             ),
         )
 
+    # ── Limits ────────────────────────────────────────────────────────────
+
+    def _to_replace(self, owner: str) -> List[Session]:
+        """The visitor's oldest sessions that must end before they start another."""
+        mine = sorted((s for s in self._sessions.values() if s.active and s.owner == owner),
+                      key=lambda s: s.created_at)
+        return mine[:max(0, len(mine) - self.config.sessionDefaults.maxSessionsPerVisitor + 1)]
+
+    def _check_limits(self, owner: str, client_ip: str) -> None:
+        sd = self.config.sessionDefaults
+        # The visitor's own oldest session makes way, so it doesn't count.
+        replaced = self._to_replace(owner)
+        active = [s for s in self._sessions.values() if s.active and s not in replaced]
+        if sum(s.client_ip == client_ip for s in active) >= sd.maxSessionsPerIp:
+            raise SessionLimitError("Too many notebooks are running from your network. Try again soon.")
+        if len(active) >= sd.maxSessions:
+            raise SessionLimitError("Every notebook slot is in use right now. Try again in a few minutes.")
+
+        now = time.monotonic()
+        for ip in [ip for ip, seen in self._starts.items() if not seen or now - seen[-1] > 3600]:
+            del self._starts[ip]
+        recent = self._starts[client_ip]
+        while recent and now - recent[0] > 3600:
+            recent.popleft()
+        if len(recent) >= sd.startsPerIpPerHour:
+            raise SessionLimitError("Too many notebooks started from your network this hour. Try again later.")
+        recent.append(now)
+
     # ── Public API ────────────────────────────────────────────────────────
 
-    async def create_session(self, notebook: NotebookEntry) -> Session:
-        async with self._lock:
-            active = [
-                s for s in self._sessions.values()
-                if s.status in ("pending", "starting", "running")
-            ]
-            if len(active) >= self.config.sessionDefaults.maxSessions:
-                raise RuntimeError(
-                    f"Max sessions ({self.config.sessionDefaults.maxSessions}) reached"
-                )
+    async def create_session(
+        self, notebook: NotebookEntry, owner: str, client_ip: str, digest: str
+    ) -> Session:
+        nb = get_notebook_json(notebook, self.config.cacheDir)
+        if nb is None:
+            raise NotebookUnavailable("Notebook not yet synced — retry shortly")
+        if notebook_digest(nb) != digest:
+            raise NotebookChanged("This notebook was just updated. Reload the page to run it.")
+        commit = notebook_commit(notebook, self.config.cacheDir)
 
         session_id = str(uuid.uuid4())
-
-        # Use pre-built image if the build manager has one ready
-        if self.build_mgr:
-            prebuilt = self.build_mgr.get_image(notebook)
-            if prebuilt:
-                log.info("Using pre-built image %s for notebook '%s'", prebuilt, notebook.name)
-                # Temporarily set image on notebook for pod spec generation
-                notebook = notebook.model_copy(update={"image": prebuilt})
-
-        pod_spec = self._pod_spec(session_id, notebook)
-
         session = Session(
             session_id=session_id,
             notebook_id=notebook.id,
             notebook_name=notebook.name,
-            pod_name=pod_spec.metadata.name,
+            pod_name=f"nb-{session_id[:13]}",
+            owner=owner,
+            client_ip=client_ip,
+            notebook_digest=digest,
+            working_dir=posixpath.dirname(notebook.path),
+            code_cells={
+                i: cell["source"] for i, cell in enumerate(nb["cells"]) if cell["cell_type"] == "code"
+            },
         )
-        self._sessions[session_id] = session
+        async with self._lock:
+            self._check_limits(owner, client_ip)
+            for old in self._to_replace(owner):
+                await self.delete_session(old.session_id)
+            self._sessions[session_id] = session
 
-        loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(
-                None,
-                lambda: self._api().create_namespaced_pod(self._ns(), pod_spec),
-            )
-            log.info("Created pod %s for session %s", session.pod_name, session_id)
-        except Exception as e:
-            session.status = "error"
-            log.error("Pod creation failed: %s", e)
+            await asyncio.to_thread(
+                self._api().create_namespaced_pod, self._ns(), self._pod_spec(session, notebook, commit))
+            log.info("Created pod %s for notebook %s", session.pod_name, notebook.id)
+        except Exception:
+            self._sessions.pop(session_id, None)
             raise
 
         asyncio.create_task(self._await_ready(session))
@@ -227,146 +280,142 @@ class SessionManager:
             return False
         session.status = "terminating"
         try:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None,
-                lambda: self._api().delete_namespaced_pod(
-                    session.pod_name,
-                    self._ns(),
-                    body=k8s.V1DeleteOptions(grace_period_seconds=5),
-                ),
-            )
-            log.info("Deleted pod %s", session.pod_name)
+            await self._delete_pod(session.pod_name)
         except Exception as e:
+            # activeDeadlineSeconds still ends the pod if this never succeeds.
             log.warning("Error deleting pod %s: %s", session.pod_name, e)
         self._sessions.pop(session_id, None)
         return True
 
-    def get_session(self, session_id: str) -> Optional[Session]:
-        return self._sessions.get(session_id)
+    async def _delete_pod(self, name: str) -> None:
+        await asyncio.to_thread(
+            self._api().delete_namespaced_pod, name, self._ns(),
+            body=k8s.V1DeleteOptions(grace_period_seconds=5))
+        log.info("Deleted pod %s", name)
 
-    def list_sessions(self) -> List[Session]:
-        return list(self._sessions.values())
-
-    def touch_session(self, session_id: str) -> None:
+    def get_session(self, session_id: str, owner: str) -> Optional[Session]:
+        """The visitor's own session. Someone else's looks like it doesn't exist."""
         s = self._sessions.get(session_id)
-        if s:
-            s.last_activity = datetime.now(timezone.utc)
+        if s and owner and secrets.compare_digest(s.owner.encode(), owner.encode()):
+            return s
+        return None
 
-    async def interrupt_kernel(self, session_id: str) -> bool:
-        s = self._sessions.get(session_id)
-        if not s or s.status != "running":
+    def list_sessions(self, owner: str) -> List[Session]:
+        return [s for s in self._sessions.values() if self.get_session(s.session_id, owner)]
+
+    async def interrupt_kernel(self, session: Session) -> bool:
+        if session.status != "running":
             return False
         try:
-            async with aiohttp.ClientSession() as http:
+            async with aiohttp.ClientSession(headers=session.auth_headers) as http:
                 async with http.post(
-                    f"http://{s.pod_ip}:8888/api/kernels/{s.kernel_id}/interrupt",
+                    f"http://{session.pod_ip}:{JUPYTER_PORT}/api/kernels/{session.kernel_id}/interrupt",
                     timeout=aiohttp.ClientTimeout(total=5),
                 ) as resp:
                     return resp.status == 204
         except Exception as e:
-            log.warning("Interrupt failed for session %s: %s", session_id, e)
+            log.warning("Interrupt failed for pod %s: %s", session.pod_name, e)
             return False
 
-    # ── Background tasks ─────────────────────────────────────────────────
+    # ── Cleanup ───────────────────────────────────────────────────────────
 
-    async def reap_idle_sessions(self) -> int:
-        timeout_secs = self.config.sessionDefaults.idleTimeoutMinutes * 60
-        now = datetime.now(timezone.utc)
-        to_delete = []
+    async def delete_leftover_pods(self) -> None:
+        """Sessions live in memory, so pods from a previous run have no owner."""
+        try:
+            pods = await asyncio.to_thread(
+                self._api().list_namespaced_pod, self._ns(),
+                label_selector=f"{SESSION_LABEL}={SESSION_VALUE}")
+            known = {s.pod_name for s in self._sessions.values()}
+            for pod in pods.items:
+                if pod.metadata.name not in known:
+                    await self._delete_pod(pod.metadata.name)
+        except Exception as e:
+            log.warning("Could not clean up leftover session pods: %s", e)
+
+    async def delete_all(self) -> None:
+        await asyncio.gather(*(self.delete_session(sid) for sid in list(self._sessions)))
+
+    async def reap_sessions(self) -> int:
+        sd = self.config.sessionDefaults
+        now = _now()
+        expired = []
         for sid, s in list(self._sessions.items()):
-            if s.status == "running":
-                idle = (now - s.last_activity).total_seconds()
-                if idle > timeout_secs:
-                    log.info("Reaping idle session %s (idle %.0fs)", sid, idle)
-                    to_delete.append(sid)
-            elif s.status == "error":
-                age = (now - s.created_at).total_seconds()
-                if age > 1800:  # keep error pods for 30 min so logs stay readable
-                    to_delete.append(sid)
-        for sid in to_delete:
+            idle = (now - s.last_activity).total_seconds()
+            age = (now - s.created_at).total_seconds()
+            if (
+                (s.status == "running" and idle > sd.idleTimeoutMinutes * 60)
+                or (s.status == "error" and age > 600)
+                or age > sd.maxLifetimeMinutes * 60 + sd.kernelStartupTimeoutSeconds
+            ):
+                expired.append(sid)
+        for sid in expired:
             await self.delete_session(sid)
-        return len(to_delete)
+        return len(expired)
 
     async def reaper_task(self) -> None:
         while True:
             await asyncio.sleep(60)
             try:
-                n = await self.reap_idle_sessions()
+                n = await self.reap_sessions()
                 if n:
-                    log.info("Reaped %d session(s)", n)
+                    log.info("Ended %d idle or expired session(s)", n)
             except Exception as e:
                 log.error("Reaper error: %s", e)
 
-    # ── Internal: wait for pod + kernel ──────────────────────────────────
+    # ── Startup ───────────────────────────────────────────────────────────
 
     async def _await_ready(self, session: Session) -> None:
-        timeout = self.config.sessionDefaults.kernelStartupTimeoutSeconds
-        start = time.monotonic()
         session.status = "starting"
-        loop = asyncio.get_event_loop()
-
-        # 1. Wait for pod Running phase
-        while time.monotonic() - start < timeout:
-            try:
-                pod = await loop.run_in_executor(
-                    None,
-                    lambda: self._api().read_namespaced_pod(session.pod_name, self._ns()),
-                )
-                phase = pod.status.phase
-                pod_ip = pod.status.pod_ip
-                if phase == "Running" and pod_ip:
-                    session.pod_ip = pod_ip
-                    log.info("Pod %s running at %s", session.pod_name, pod_ip)
-                    break
-                if phase in ("Failed", "Succeeded", "Unknown"):
-                    session.status = "error"
-                    log.error("Pod %s reached unexpected phase: %s", session.pod_name, phase)
-                    return
-            except Exception as e:
-                log.debug("Pod status check error: %s", e)
-            await asyncio.sleep(2)
-        else:
+        try:
+            await asyncio.wait_for(
+                self._start_kernel(session), self.config.sessionDefaults.kernelStartupTimeoutSeconds)
+        except Exception as e:
+            log.error("Pod %s didn't start: %r", session.pod_name, e)
+            if session.status == "terminating":
+                return
             session.status = "error"
-            log.error("Timeout waiting for pod %s to start", session.pod_name)
-            return
-
-        # 2. Wait for Jupyter server to accept requests
-        jupyter_url = f"http://{session.pod_ip}:8888"
-        async with aiohttp.ClientSession() as http:
-            while time.monotonic() - start < timeout:
-                try:
-                    async with http.get(
-                        f"{jupyter_url}/api",
-                        timeout=aiohttp.ClientTimeout(total=3),
-                    ) as resp:
-                        if resp.status == 200:
-                            log.info("Jupyter server ready on %s", session.pod_name)
-                            break
-                except Exception:
-                    pass
-                await asyncio.sleep(2)
-            else:
-                session.status = "error"
-                log.error("Timeout waiting for Jupyter on pod %s", session.pod_name)
-                return
-
-            # 3. Start a Python kernel
+            session.error = "The notebook's environment couldn't start. Try again later."
+            # Free the node right away; the session stays to report the error.
             try:
-                async with http.post(
-                    f"{jupyter_url}/api/kernels",
-                    json={"name": "python3"},
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp:
-                    if resp.status not in (200, 201):
-                        raise RuntimeError(f"Kernel create returned {resp.status}")
-                    data = await resp.json()
-                    session.kernel_id = data["id"]
-                    log.info("Kernel %s started on pod %s", session.kernel_id, session.pod_name)
+                await self._delete_pod(session.pod_name)
             except Exception as e:
-                session.status = "error"
-                log.error("Kernel start failed: %s", e)
-                return
+                log.warning("Error deleting pod %s: %s", session.pod_name, e)
+            return
+        if session.status == "starting":
+            session.status = "running"
+            session.last_activity = _now()
 
-        session.status = "running"
-        session.last_activity = datetime.now(timezone.utc)
+    async def _start_kernel(self, session: Session) -> None:
+        while not session.pod_ip:
+            pod = await asyncio.to_thread(self._api().read_namespaced_pod, session.pod_name, self._ns())
+            if pod.status.phase == "Running" and pod.status.pod_ip:
+                session.pod_ip = pod.status.pod_ip
+                break
+            if pod.status.phase in ("Failed", "Succeeded"):
+                raise RuntimeError(f"pod reached phase {pod.status.phase}")
+            for c in (pod.status.init_container_statuses or []) + (pod.status.container_statuses or []):
+                waiting = c.state and c.state.waiting
+                if waiting and waiting.reason in ("ImagePullBackOff", "InvalidImageName"):
+                    raise RuntimeError(f"cannot pull {c.image}: has CI built it, and is it public?")
+            await asyncio.sleep(2)
+
+        base = f"http://{session.pod_ip}:{JUPYTER_PORT}"
+        async with aiohttp.ClientSession(headers=session.auth_headers) as http:
+            while True:
+                try:
+                    async with http.get(f"{base}/api/status", timeout=aiohttp.ClientTimeout(total=3)) as resp:
+                        if resp.status == 200:
+                            break
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
+                await asyncio.sleep(1)
+
+            # Start in the notebook's own folder so its relative paths work.
+            async with http.post(
+                f"{base}/api/kernels",
+                json={"name": "python3", "path": session.working_dir},
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                resp.raise_for_status()
+                session.kernel_id = (await resp.json())["id"]
+        log.info("Kernel started on pod %s", session.pod_name)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import yaml
 from pydantic import BaseModel
@@ -13,6 +13,7 @@ from pydantic import BaseModel
 class ResourceSpec(BaseModel):
     cpu: str = "1"
     memory: str = "2Gi"
+    ephemeralStorage: str = "5Gi"  # only used as a limit
 
 
 class Resources(BaseModel):
@@ -25,8 +26,7 @@ class NotebookEntry(BaseModel):
     repo: str
     ref: str = "main"
     path: str
-    envFile: str = ""   # explicit path to requirements.txt or environment.yml; auto-discovered if empty
-    image: str = ""     # pre-built session image; skips env install entirely when set
+    image: str = ""     # pre-built session image; overrides the image CI built for the repo
     thumbnail: str = "" # URL for card preview image (optional)
     tags: List[str] = []
     description: str = ""
@@ -40,11 +40,21 @@ class NotebookEntry(BaseModel):
 
 
 class SessionDefaults(BaseModel):
-    image: str = "jupyter/minimal-notebook:latest"
+    image: str = "quay.io/jupyter/minimal-notebook:2026-12-22"
+    # Fetches the notebook repo before the kernel starts.
+    gitImage: str = "alpine/git:v2.54.1"
     resources: Resources = Resources()
-    idleTimeoutMinutes: int = 30
-    maxSessions: int = 20
-    kernelStartupTimeoutSeconds: int = 60
+    nodeSelector: Dict[str, str] = {}
+    idleTimeoutMinutes: int = 15
+    maxLifetimeMinutes: int = 120
+    kernelStartupTimeoutSeconds: int = 900
+    maxSessions: int = 6
+    maxSessionsPerVisitor: int = 1
+    maxSessionsPerIp: int = 3
+    startsPerIpPerHour: int = 20
+    # Header the proxy sets with the visitor's address, e.g. CF-Connecting-IP.
+    # Empty: use the connection's own address.
+    clientIpHeader: str = ""
 
 
 class Theme(BaseModel):
@@ -66,12 +76,10 @@ class ImageConfig(BaseModel):
     tag: str = "latest"
 
 
-class BuildConfig(BaseModel):
-    enabled: bool = False
-    registry: str = ""            # image name prefix, e.g. ghcr.io/org/repo/sessions
-    pushSecretName: str = ""      # Secret with raw token under key 'api' (e.g. from ExternalSecrets)
-    pullSecretName: str = ""      # docker-registry secret for pulling built images (leave empty if public)
-    buildkitServiceName: str = "" # defaults to <release-name>-buildkit-service
+class SessionImages(BaseModel):
+    # Where CI pushes one environment image per notebook repo. Empty: every
+    # session uses sessionDefaults.image.
+    repository: str = ""
 
 
 class AppConfig(BaseModel):
@@ -80,7 +88,7 @@ class AppConfig(BaseModel):
     theme: Theme = Theme()
     ingress: IngressConfig = IngressConfig()
     image: ImageConfig = ImageConfig()
-    build: BuildConfig = BuildConfig()
+    sessionImages: SessionImages = SessionImages()
     namespace: str = "default"
     cacheDir: str = "/tmp/notebook-cache"
 

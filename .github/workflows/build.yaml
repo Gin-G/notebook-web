@@ -12,7 +12,11 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  validate:
+    uses: ./.github/workflows/validate.yaml
+
   build:
+    needs: validate
     name: Build Docker image
     runs-on: ubuntu-latest
     permissions:

@@ -1,0 +1,12 @@
+# A backstop for maxSessions: the gallery itself, its replacement during a
+# rollout, and sessions that are still shutting down.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "notebook-gallery.fullname" . }}-pods
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "notebook-gallery.labels" . | nindent 4 }}
+spec:
+  hard:
+    pods: {{ add (int .Values.sessionDefaults.maxSessions) (int .Values.replicaCount) 4 | quote }}

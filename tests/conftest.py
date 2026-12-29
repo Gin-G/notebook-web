@@ -1,0 +1,123 @@
+"""A gallery with one real git repo, a fake Kubernetes API and, for the kernel
+tests, a real Jupyter server standing in for the session pod."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import nbformat
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app import kernel_proxy, main, session_manager
+from app.config import AppConfig
+
+NOTEBOOK_ID = "demo-analysis"
+
+
+class FakeCluster:
+    """Just enough of CoreV1Api. Pods never start unless `jupyter_port` is set."""
+
+    def __init__(self):
+        self.pods, self.created, self.processes = {}, [], []
+        self.jupyter_port = None
+        self.waiting_reason = None
+
+    def create_namespaced_pod(self, namespace, pod):
+        self.pods[pod.metadata.name] = pod
+        self.created.append(pod)
+        if self.jupyter_port:
+            jupyter = pod.spec.containers[0]
+            root = Path(self.repo_dir)
+            env = {**os.environ, **{e.name: e.value for e in jupyter.env}}
+            self.processes.append(subprocess.Popen(
+                [sys.executable, "-m", "jupyter_server", "--no-browser", "--ip=127.0.0.1",
+                 f"--port={self.jupyter_port}", f"--ServerApp.root_dir={root}",
+                 "--ServerApp.terminals_enabled=False"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def read_namespaced_pod(self, name, namespace):
+        waiting = self.waiting_reason and NS(reason=self.waiting_reason)
+        return NS(status=NS(
+            phase="Running" if self.jupyter_port else "Pending",
+            pod_ip="127.0.0.1" if self.jupyter_port else None,
+            init_container_statuses=[],
+            container_statuses=[NS(image="img", state=NS(waiting=waiting))]))
+
+    def list_namespaced_pod(self, namespace, label_selector):
+        key, value = label_selector.split("=")
+        return NS(items=[p for p in self.pods.values() if p.metadata.labels.get(key) == value])
+
+    def delete_namespaced_pod(self, name, namespace, body):
+        self.pods.pop(name, None)
+        for p in self.processes:
+            p.terminate()
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "source"
+    (root / "notebooks").mkdir(parents=True)
+    (root / "notebooks" / "data.txt").write_text("from the repo")
+    nb = nbformat.v4.new_notebook(cells=[
+        nbformat.v4.new_markdown_cell("# Analysis"),
+        nbformat.v4.new_code_cell("print(open('data.txt').read())"),
+        nbformat.v4.new_code_cell("import time\nprint('sleeping', flush=True)\ntime.sleep(60)"),
+    ])
+    nbformat.write(nb, root / "notebooks" / "analysis.ipynb")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "first")
+    return root
+
+
+@pytest.fixture
+def cluster(monkeypatch, tmp_path, repo):
+    fake = FakeCluster()
+    fake.repo_dir = tmp_path / "cache" / "demo" / "repo"
+    monkeypatch.setattr(session_manager.SessionManager, "_api", lambda self: fake)
+    yield fake
+    for p in fake.processes:
+        p.kill()
+
+
+@pytest.fixture
+def settings():
+    return {}
+
+
+@pytest.fixture
+def gallery(monkeypatch, tmp_path, repo, cluster, settings):
+    """Start the app; call it to get another visitor's browser."""
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({
+        "cacheDir": str(tmp_path / "cache"),
+        "namespace": "test",
+        "notebooks": [{"name": "Demo", "repo": str(repo), "path": "notebooks"}],
+        "sessionDefaults": {"clientIpHeader": "CF-Connecting-IP", **settings},
+    }))
+    monkeypatch.setenv("CONFIG_PATH", str(path))
+    with TestClient(main.app) as started:
+        def visitor(ip="203.0.113.1"):
+            browser = TestClient(main.app, headers={"CF-Connecting-IP": ip})
+            browser.portal = started.portal  # share the running event loop
+            return browser
+        yield visitor
+
+
+def digest(browser):
+    return browser.get(f"/api/notebooks/{NOTEBOOK_ID}/ipynb").headers["X-Notebook-Digest"]
+
+
+def start(browser, **overrides):
+    return browser.post("/api/sessions", json={
+        "notebook_id": NOTEBOOK_ID, "notebook_digest": digest(browser), **overrides})

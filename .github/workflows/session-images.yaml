@@ -1,0 +1,61 @@
+name: Session images
+
+# Builds each notebook repo's environment with repo2docker, so the cluster
+# never builds images itself. Run it by hand after adding a notebook.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 7 * * 1"
+
+env:
+  # The deployed catalog. Override with a repository variable.
+  CATALOG: ${{ vars.CATALOG_URL || 'https://raw.githubusercontent.com/Gin-G/argo-k8s-stuff/main/values/notebook-web-values.yaml' }}
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      images: ${{ steps.list.outputs.images }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml==6.0.5
+      - id: list
+        run: |
+          images=$(python scripts/build_session_images.py list "$CATALOG")
+          echo "$images"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: list
+    if: needs.list.outputs.images != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.list.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install jupyter-repo2docker==2026.12.0
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        env:
+          REPO: ${{ matrix.repo }}
+          REF: ${{ matrix.ref }}
+          IMAGE: ${{ matrix.image }}
+        run: python scripts/build_session_images.py build "$REPO" "$REF" "$IMAGE"

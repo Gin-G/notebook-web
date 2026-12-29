@@ -1,0 +1,5 @@
+-r requirements.txt
+httpx==0.29.0
+ipykernel==7.4.0
+jupyter-server==2.21.3
+pytest==9.2.0

@@ -1,37 +1,52 @@
 # notebook-web
 
-A self-hosted Jupyter notebook gallery. Notebooks are rendered in a custom web UI — no JupyterLab, no Binder. Users click a notebook, a Kubernetes pod starts with a pre-built environment, and they run cells directly in the browser.
+Showcase Jupyter notebooks that anyone can run from a web page. Visitors need nothing but a browser: no account, no JupyterLab, no Binder. They read the notebook, press Run, and the outputs come from a real Python kernel in your Kubernetes cluster.
+
+Visitors can run the published cells but not change them.
 
 ## How it works
 
-1. **Gallery** — `chart/values.yaml` defines the notebook catalog (repo, path, description, tags).
-2. **Pre-built images** — on startup the app launches one Kubernetes Job per unique `(repo, ref)` pair. Each job runs [`repo2docker`](https://repo2docker.readthedocs.io/) inside a Docker-in-Docker container, builds an image with all notebook dependencies baked in, and pushes it to your registry. Results are cached in a ConfigMap so restarts don't rebuild unnecessarily.
-3. **Session pods** — clicking "Launch" creates a K8s pod: a `notebook-fetcher` init container clones the repo, then the main `jupyter` container starts instantly from the pre-built image.
-4. **Kernel proxy** — the FastAPI app proxies WebSocket traffic from the browser to the Jupyter kernel running in the pod.
+1. **Gallery**: the Helm values list the notebooks (repo, path, description, tags). The app clones each repo and re-syncs it hourly.
+2. **Environment images**: a GitHub Actions workflow builds one image per notebook repo with [`repo2docker`](https://repo2docker.readthedocs.io/). The cluster never builds images.
+3. **Sessions**: "Launch" starts a pod from that image with the notebook's repo checked out at the commit the gallery is showing.
+4. **Kernel proxy**: the browser asks the app to run a cell by number. The app looks the code up in its own copy of the notebook, sends it to the pod's kernel, and streams the results back.
+
+## What keeps it safe to leave open
+
+| Risk | Guard |
+|---|---|
+| A visitor sends their own code | The WebSocket accepts only `{"run": <cell number>, "id": <uuid>}`. Anything else is ignored (`app/kernel_proxy.py`). |
+| Someone joins or stops another visitor's session | A random HttpOnly cookie owns each session. To everyone else it doesn't exist. WebSockets from other sites are refused. |
+| Notebook code reaches the cluster or home network | A NetworkPolicy allows session pods only DNS and the public internet. |
+| Another pod connects to a session's Jupyter server | Only the gallery may connect, and each server has its own random token. |
+| Notebook code escapes its container | Non-root, no capabilities, no privilege escalation, default seccomp, no service account token. |
+| Someone uses up the cluster | Limits per visitor, per address, per hour and overall; idle and maximum lifetimes; CPU, memory and disk limits; a pod quota. |
+
+The NetworkPolicy only works if the cluster's network plugin enforces it (Cilium and Calico do; plain Flannel doesn't).
+
+You still decide what runs: code comes from the repos in your catalog, including whatever is pushed to the branch you list, and notebooks can put HTML and JavaScript on the page. List only repos you trust.
 
 ## Adding a notebook
 
-Edit `chart/values.yaml` and configure a push registry so the app can build and cache images:
+1. Add it to the values file:
 
-```yaml
-build:
-  registry: ghcr.io/org/notebook-web/sessions
-  pushSecretName: ghcr-push   # kubectl create secret docker-registry ...
+   ```yaml
+   sessionImages:
+     repository: ghcr.io/you/notebook-web/session
 
-notebooks:
-  - name: "My Analysis"
-    repo: "https://github.com/org/repo.git"
-    ref: "main"
-    path: "notebooks/analysis.ipynb"
-    description: "What this notebook does"
-    tags: ["python", "pandas"]
-```
+   notebooks:
+     - name: "My Analysis"
+       repo: "https://github.com/org/repo.git"
+       ref: "main"                        # a branch
+       path: "notebooks/analysis.ipynb"   # or a folder, for every notebook in it
+       description: "What this notebook does"
+       tags: ["python", "pandas"]
+   ```
 
-Deploy or restart the app. It will detect the new notebook, launch a repo2docker build Job, and start serving fast sessions once the image is ready. You can watch build progress with:
+2. Run the **Session images** workflow (Actions tab). It also runs weekly to pick up environment changes. It reads the catalog at the URL in the `CATALOG_URL` repository variable, or the default in `session-images.yaml`.
+3. The first time only: make the `session` package public in its GitHub package settings, so the cluster can pull it.
 
-```bash
-kubectl logs -n <namespace> -l app.kubernetes.io/managed-by=notebook-gallery-builder -f
-```
+Until its image exists, launching the notebook shows an error. To use an image you built yourself, set `image:` on the notebook.
 
 ### Environment detection
 
@@ -50,24 +65,37 @@ See the [repo2docker documentation](https://repo2docker.readthedocs.io/en/latest
 
 ```bash
 helm upgrade --install notebook-web ./chart \
-  --namespace notebook-web --create-namespace \
-  -f chart/values.yaml
+  --namespace notebook-web --create-namespace -f my-values.yaml
 ```
 
-The app image is built and pushed to GHCR on every merge to `main`. The Helm chart `image.tag` is updated automatically by CI.
+Pushing to `main` runs the tests, builds the app image, and updates `image.tag` in `chart/values.yaml`. Every setting is described in [chart/values.yaml](chart/values.yaml). The ones to look at before going public:
+
+| Setting | Why |
+|---|---|
+| `ingress.*` | Host name and TLS. The proxy must pass WebSockets and keep the `Host` header. |
+| `sessionDefaults.clientIpHeader` | Behind a proxy, name the header holding the visitor's address (Cloudflare: `CF-Connecting-IP`), or every visitor shares one per-address limit. |
+| `sessionDefaults.maxSessions` | Multiply by the memory limit to see the most that sessions can use. |
+| `sessionDefaults.nodeSelector` | Keep sessions on nodes with room for them and their images. |
+| `sessionNetwork.blockedCidrs` | Private ranges are blocked already. Add any other network of yours. |
+
+Label the namespace `pod-security.kubernetes.io/enforce: restricted` as a second barrier; everything in the chart meets it.
+
+Run one replica. Sessions are held in memory, so restarting the app ends them.
 
 ## Local development
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
+python -m pytest
 uvicorn app.main:app --reload
 ```
 
-Config is loaded from `chart/values.yaml` when running locally.
+The app reads `chart/values.yaml` when run locally. Previews work without a cluster; launching needs one the app can reach, including its pod addresses.
 
 ## CI workflows
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `build.yaml` | push to `main` | Builds and pushes the app Docker image; updates `chart/values.yaml` image tag |
-| `build-sessions.yaml` | `chart/values.yaml` changed | Optional: pre-builds session images in CI rather than on first app startup. Useful when forking this repo to manage your own notebooks. |
+| `build.yaml` | push to `main`, pull requests | Runs `validate.yaml`, builds the app image; on `main`, pushes it and updates the chart |
+| `validate.yaml` | called by `build.yaml` | Tests, chart lint and render |
+| `session-images.yaml` | by hand, weekly | Builds each notebook repo's environment image |

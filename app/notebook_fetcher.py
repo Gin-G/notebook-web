@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import re
 from pathlib import Path
@@ -21,7 +23,7 @@ def _repo_dir(notebook: NotebookEntry, cache_dir: str) -> Path:
     return Path(cache_dir) / (notebook.cacheId or notebook.id) / "repo"
 
 
-def _notebook_path(notebook: NotebookEntry, cache_dir: str) -> Path:
+def notebook_path(notebook: NotebookEntry, cache_dir: str) -> Path:
     return _repo_dir(notebook, cache_dir) / notebook.path
 
 
@@ -60,7 +62,7 @@ def sync_notebook(notebook: NotebookEntry, cache_dir: str) -> Optional[Path]:
         log.error("Failed to sync notebook '%s': %s", notebook.name, e)
         return None
 
-    nb_path = _notebook_path(notebook, cache_dir)
+    nb_path = notebook_path(notebook, cache_dir)
     if not nb_path.exists():
         log.error("Notebook path not found after sync: %s", nb_path)
         return None
@@ -89,36 +91,24 @@ def render_preview(nb_path: Path) -> str:
     return match.group(1).strip() if match else body
 
 
-def find_env_file(notebook: NotebookEntry, cache_dir: str) -> Optional[Path]:
-    """Return the path to the env/requirements file on disk, or None if not found."""
-    repo_dir = _repo_dir(notebook, cache_dir)
-    nb_dir = str(notebook.path).rsplit("/", 1)[0] if "/" in notebook.path else "."
-
-    if notebook.envFile:
-        p = repo_dir / notebook.envFile
-        return p if p.exists() else None
-
-    candidates = [
-        repo_dir / nb_dir / "requirements.txt",
-        repo_dir / "requirements.txt",
-        repo_dir / nb_dir / "environment.yml",
-        repo_dir / "environment.yml",
-        repo_dir / nb_dir / "environment.yaml",
-        repo_dir / "environment.yaml",
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
-    return None
-
-
 def get_notebook_json(notebook: NotebookEntry, cache_dir: str) -> Optional[dict]:
     """Return the .ipynb as a plain dict (nbformat 4), or None if not yet synced."""
-    nb_path = _notebook_path(notebook, cache_dir)
+    nb_path = notebook_path(notebook, cache_dir)
     if not nb_path.exists():
         return None
     with open(nb_path) as f:
         return nbformat.read(f, as_version=4)
+
+
+def notebook_commit(notebook: NotebookEntry, cache_dir: str) -> str:
+    """Commit the gallery is showing, so a session runs exactly that version."""
+    return git.Repo(_repo_dir(notebook, cache_dir)).head.commit.hexsha
+
+
+def notebook_digest(nb: dict) -> str:
+    """Changes whenever the cells do. Ties a browser page to a session."""
+    cells = [[c["cell_type"], c["source"]] for c in nb["cells"]]
+    return hashlib.sha256(json.dumps(cells).encode()).hexdigest()[:16]
 
 
 def _notebook_title(nb_path: Path) -> str:

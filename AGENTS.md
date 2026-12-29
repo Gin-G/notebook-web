@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Self-hosted Jupyter notebook gallery: FastAPI app with a custom browser-side renderer that launches per-session Kubernetes pods and proxies kernel WebSockets to them.
+Showcase of Jupyter notebooks that anyone can run, but not edit, from a web page. A FastAPI app renders them, starts a Kubernetes pod per visitor session, and runs published cells on request.
 
 Project status, goals and the open to-do list live in [IDEA.md](IDEA.md). The IdeaBRD tracker app reads and writes that file, so keep its YAML frontmatter (`status`, `progress`) and the `## Todos` checkbox list format intact when you edit it, and tick or add to-dos there when your change completes or creates one.
 
@@ -8,20 +8,21 @@ Project status, goals and the open to-do list live in [IDEA.md](IDEA.md). The Id
 
 - Python 3.11, FastAPI + uvicorn, pydantic v2, `kubernetes` client, nbconvert/nbformat, GitPython (`requirements.txt`)
 - Frontend: Jinja templates + vanilla JS (CodeMirror, marked.js) in `app/static/`, no build step
-- Helm chart `notebook-gallery` with optional `buildkit-service` subchart (`chart/Chart.yaml`, enabled by `build.enabled`)
-- Session images built from notebook repos via repo2docker (Dockerfile generation) + in-cluster BuildKit
+- Helm chart `notebook-gallery`
+- Session images built by GitHub Actions with repo2docker; nothing is built in the cluster
 
 ## Layout
 
 - `app/main.py` – FastAPI routes: gallery pages, `/api/notebooks*`, `/api/sessions*`, `/ws/kernel/{session_id}`
 - `app/config.py` – pydantic `AppConfig`; loads catalog/settings from `CONFIG_PATH` (JSON or YAML)
-- `app/session_manager.py` – creates/deletes session pods
-- `app/kernel_proxy.py` – browser <-> in-pod Jupyter kernel WebSocket proxy
-- `app/build_manager.py` – one K8s Job per unique `(repo, ref)`: git clone -> repo2docker dry-run -> buildctl push; results cached in a ConfigMap
-- `app/notebook_fetcher.py` – clones repos into `cacheDir`, discovers `environment.yml` / `requirements.txt`
+- `app/session_manager.py` – session pods, ownership, limits, cleanup
+- `app/kernel_proxy.py` – turns "run cell N" from the browser into a kernel request; streams results back
+- `app/images.py` – session image names, shared by the app and the CI build script
+- `app/notebook_fetcher.py` – clones repos into `cacheDir`, reads notebooks, renders previews
 - `app/templates/`, `app/static/{css,js}/` – UI (`notebook.js`, `kernel.js`, `renderers.js`)
 - `chart/` – Helm chart; `chart/values.yaml` is also the notebook catalog and the local-dev config
-- `scripts/build_session_images.py` – standalone repo2docker build that writes `image:` back into `chart/values.yaml` (needs `ruamel.yaml`, `jupyter-repo2docker`, not in `requirements.txt`)
+- `scripts/build_session_images.py` – lists and builds session images; run by `session-images.yaml`
+- `tests/` – pytest suite; `test_kernel.py` uses a real Jupyter server
 
 ## Setup
 
@@ -29,7 +30,7 @@ Project status, goals and the open to-do list live in [IDEA.md](IDEA.md). The Id
 pip install -r requirements.txt
 ```
 
-Running anything that touches sessions/builds needs a reachable cluster: the app tries in-cluster config, then falls back to your local kubeconfig.
+Running anything that touches sessions needs a reachable cluster: the app tries in-cluster config, then falls back to your local kubeconfig.
 
 ## Build
 
@@ -41,16 +42,14 @@ CI (`.github/workflows/build.yaml`): Buildx multi-arch (`linux/amd64,linux/arm64
 
 ## Test
 
-No test suite in this repo. CI (`.github/workflows/validate.yaml`) runs only:
-
 ```bash
+pip install -r requirements-dev.txt
+python -m pytest
 helm lint chart/ --strict
-helm template notebook-gallery chart/ --namespace default --set image.tag=test > /dev/null
-python -m py_compile app/config.py app/notebook_fetcher.py app/session_manager.py app/kernel_proxy.py app/main.py
-CONFIG_PATH=chart/values.yaml python -c "from app.config import load_config; print('config OK')"
+helm template notebook-gallery chart/ --set image.tag=test > /dev/null
 ```
 
-Run these before pushing. If you add a module under `app/`, consider adding it to the `py_compile` step.
+`build.yaml` runs all of these (through `validate.yaml`) before building.
 
 ## Run locally
 
@@ -68,21 +67,26 @@ helm upgrade --install notebook-web ./chart \
 ```
 
 - On push to `main`, CI rewrites `image.tag` in `chart/values.yaml` to the 7-char SHA and commits it back as `github-actions[bot]` with `[skip ci]`. Pull before editing `chart/values.yaml` to avoid conflicts.
-- Nothing in this repo shows an ArgoCD Application or which cluster consumes the chart.
-- Session image pre-builds need `build.enabled: true`, `build.registry`, and `build.pushSecretName` (a K8s Secret in the release namespace; never commit its contents).
+- Argo CD deploys it from `Gin-G/argo-k8s-stuff` (`personal/templates/notebook-web.yaml`, catalog in `values/notebook-web-values.yaml`).
+- After changing the catalog, run the `Session images` workflow.
 
 ## Conventions
 
 - All runtime settings are pydantic models in `app/config.py` mirroring `chart/values.yaml` keys (camelCase). Add a field in both places.
 - Chart deploys with a non-root, drop-ALL security context; keep the container compatible (uid 1000, writable `/tmp/notebook-cache`).
-- Single uvicorn worker (`--workers 1` in the Dockerfile); session state lives in-process.
+- Single uvicorn worker (`--workers 1` in the Dockerfile) and one replica; session state lives in-process.
+- Never let the browser choose what runs. Code, image, repo and paths come from the catalog and the gallery's own clone; `tests/test_kernel.py` guards this.
+- Look sessions up through `get_session(id, owner)` only, so nobody can reach another visitor's.
+- Session pods must keep the `notebook-gallery/role: session` label (the NetworkPolicy selects it) and meet the `restricted` Pod Security level.
+- Versions are pinned in `requirements.txt` and for every image; never use `latest`.
 
 ## Gotchas
 
-- The README describes session builds as Docker-in-Docker and lists a `build-sessions.yaml` workflow; the code actually uses repo2docker dry-run + the BuildKit subchart, and that workflow file does not exist in `.github/workflows/`.
 - `chart/values.yaml` catalog entries are placeholders (`github.com/org/notebooks.git`).
-- `chart/charts/buildkit-service-1.4.0.tgz` is a vendored subchart; update via `Chart.yaml` + `helm dependency update`, not by hand.
-- Not yet implemented (see IDEA.md): auth, idle-session reaping, per-session quotas, tests.
+- Cell numbers count every cell, markdown included. The page sends the notebook digest it rendered; a mismatch returns 409 so numbers always refer to what the visitor sees.
+- The NetworkPolicy does nothing unless the cluster's network plugin enforces it.
+- Notebook and markdown HTML is not sanitized: catalog repos are trusted.
+- If the tests die with `undefined symbol: XML_SetHashSalt16Bytes`, unset `LD_LIBRARY_PATH` (a conda libexpat is shadowing the system one).
 
 ## Other docs
 

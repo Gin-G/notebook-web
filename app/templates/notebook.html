@@ -55,9 +55,9 @@
       <h3 class="loading-title">Starting session</h3>
       <p class="loading-sub" id="loading-sub">Launching kernel pod…</p>
       <ol class="steps-list" id="steps-list">
+        <li class="step" id="step-notebook">Fetching notebook</li>
         <li class="step" id="step-pod">Creating session pod</li>
         <li class="step" id="step-kernel">Starting Python kernel</li>
-        <li class="step" id="step-notebook">Fetching notebook</li>
         <li class="step" id="step-connect">Connecting WebSocket</li>
       </ol>
       <button class="btn btn-ghost" id="btn-cancel">Cancel</button>
@@ -98,7 +98,6 @@ window.NB_CONFIG = {
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js" crossorigin="anonymous"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/markdown/markdown.min.js" crossorigin="anonymous"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js" crossorigin="anonymous"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/closebrackets.min.js" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@9.1.6/marked.min.js"></script>
 {# MathJax for LaTeX rendering — loads asynchronously #}
 <script>
@@ -108,7 +107,7 @@ window.MathJax = {
   startup: { typeset: false }
 };
 </script>
-<script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js" async></script>
+<script id="mathjax-script" src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js" async></script>
 
 {# ── App scripts ── #}
 <script src="/static/js/renderers.js"></script>

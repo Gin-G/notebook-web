@@ -19,6 +19,8 @@
   {% if theme.customCssPath %}<link rel="stylesheet" href="{{ theme.customCssPath }}">{% endif %}
 </head>
 <body>
+  {# Pages can't fill a block inside an included file, so capture it here. #}
+  {% set navbar_extra %}{% block navbar_extra %}{% endblock %}{% endset %}
   {% include "navbar.html" %}
 
   <main class="main-content">

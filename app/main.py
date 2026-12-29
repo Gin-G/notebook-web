@@ -4,11 +4,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -17,8 +18,14 @@ from pydantic import BaseModel
 
 from .config import AppConfig, NotebookEntry, load_config
 from .kernel_proxy import proxy_kernel_websocket
-from .notebook_fetcher import get_notebook_json, render_preview, sync_all
-from .session_manager import SessionManager
+from .notebook_fetcher import get_notebook_json, notebook_digest, notebook_path, render_preview, sync_all
+from .session_manager import (
+    NotebookChanged,
+    NotebookUnavailable,
+    Session,
+    SessionLimitError,
+    SessionManager,
+)
 
 log = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(__file__)
@@ -44,34 +51,13 @@ async def lifespan(app: FastAPI):
     log.info("Starting notebook gallery — %d notebook(s) configured", len(config.notebooks))
     config.notebooks = await sync_all(config.cacheDir)
 
-    # Pre-build session images for all notebooks (runs in background)
-    if config.build.enabled and config.build.registry:
-        from .build_manager import BuildManager
-        from kubernetes import client as k8s_client, config as k8s_cfg
-        try:
-            k8s_cfg.load_incluster_config()
-        except Exception:
-            k8s_cfg.load_kube_config()
-        build_mgr = BuildManager(config, k8s_client.CoreV1Api())
-        session_mgr.build_mgr = build_mgr
-        # Load the cache now so sessions created immediately after startup
-        # use pre-built images rather than falling back to the base image.
-        await build_mgr._load_cache()
-        asyncio.create_task(build_mgr.build_all(config.notebooks))
-
+    await session_mgr.delete_leftover_pods()
     asyncio.create_task(session_mgr.reaper_task())
     asyncio.create_task(_periodic_sync())
 
     yield
 
-    for s in session_mgr.list_sessions():
-        # Leave pending/starting pods alive — they belong to users and will
-        # be picked up by the new app instance via session resume.
-        if s.status in ("running", "error"):
-            try:
-                await session_mgr.delete_session(s.session_id)
-            except Exception:
-                pass
+    await session_mgr.delete_all()
 
 
 async def _periodic_sync() -> None:
@@ -79,8 +65,6 @@ async def _periodic_sync() -> None:
         await asyncio.sleep(3600)
         try:
             config.notebooks = await sync_all(config.cacheDir)
-            if session_mgr.build_mgr:
-                asyncio.create_task(session_mgr.build_mgr.build_all(config.notebooks))
         except Exception as e:
             log.error("Periodic sync error: %s", e)
 
@@ -149,6 +133,11 @@ async def notebook_page(request: Request, notebook_id: str, preview: int = 0):
     )
 
 
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+
 # ── Notebook API ──────────────────────────────────────────────────────────────
 
 @app.get("/api/notebooks")
@@ -167,7 +156,8 @@ async def get_ipynb(notebook_id: str):
     data = get_notebook_json(nb, config.cacheDir)
     if data is None:
         raise HTTPException(503, "Notebook not yet synced — retry shortly")
-    return JSONResponse(content=data)
+    return JSONResponse(
+        content=data, headers={"X-Notebook-Digest": notebook_digest(data), "Cache-Control": "no-cache"})
 
 
 @app.get("/api/notebooks/{notebook_id}/preview", response_class=HTMLResponse)
@@ -175,93 +165,114 @@ async def notebook_preview(notebook_id: str):
     nb = _find(notebook_id)
     if not nb:
         raise HTTPException(404, "Notebook not found")
-    nb_path = Path(config.cacheDir) / nb.id / "repo" / nb.path
+    nb_path = notebook_path(nb, config.cacheDir)
     if not nb_path.exists():
         raise HTTPException(503, "Notebook not yet synced")
     return render_preview(nb_path)
 
 
 # ── Session API ───────────────────────────────────────────────────────────────
+#
+# No sign-in: a random cookie identifies the browser, and every route below
+# only ever finds sessions that belong to it.
 
-class CreateSessionRequest(BaseModel):
-    notebook_id: str
-
-
-@app.post("/api/sessions", status_code=202)
-async def create_session(req: CreateSessionRequest):
-    nb = _find(req.notebook_id)
-    if not nb:
-        raise HTTPException(404, "Notebook not found")
-    image_ready = bool(nb.image) or bool(
-        session_mgr.build_mgr and session_mgr.build_mgr.get_image(nb)
-    )
-    try:
-        session = await session_mgr.create_session(nb)
-    except RuntimeError as e:
-        raise HTTPException(429, str(e))
-    return {
-        "session_id": session.session_id,
-        "notebook_id": session.notebook_id,
-        "status": session.status,
-        "image_ready": image_ready,
-    }
+VISITOR_COOKIE = "nb_visitor"
 
 
-@app.get("/api/sessions/{session_id}")
-async def get_session(session_id: str):
-    s = session_mgr.get_session(session_id)
+def _new_visitor(request: Request, response: Response) -> str:
+    """The browser's cookie, set now if it doesn't have one yet."""
+    visitor = request.cookies.get(VISITOR_COOKIE, "")
+    if len(visitor) < 32:
+        visitor = secrets.token_urlsafe(32)
+    https = "https" in (request.url.scheme, request.headers.get("x-forwarded-proto", ""))
+    response.set_cookie(
+        VISITOR_COOKIE, visitor, max_age=7 * 86400, httponly=True, samesite="lax", secure=https)
+    return visitor
+
+
+def _own_session(session_id: str, request: Request) -> Session:
+    s = session_mgr.get_session(session_id, request.cookies.get(VISITOR_COOKIE, ""))
     if not s:
         raise HTTPException(404, "Session not found")
+    return s
+
+
+def _client_ip(request: Request) -> str:
+    header = config.sessionDefaults.clientIpHeader
+    return (header and request.headers.get(header)) or (request.client.host if request.client else "")
+
+
+def _public(s: Session) -> dict:
     return {
         "session_id": s.session_id,
         "notebook_id": s.notebook_id,
         "notebook_name": s.notebook_name,
+        "notebook_digest": s.notebook_digest,
         "status": s.status,
-        "kernel_id": s.kernel_id,
+        "error": s.error,
         "created_at": s.created_at.isoformat(),
         "last_activity": s.last_activity.isoformat(),
     }
 
 
+class CreateSessionRequest(BaseModel):
+    notebook_id: str
+    notebook_digest: str
+
+
+@app.post("/api/sessions", status_code=202)
+async def create_session(req: CreateSessionRequest, request: Request, response: Response):
+    nb = _find(req.notebook_id)
+    if not nb:
+        raise HTTPException(404, "Notebook not found")
+    try:
+        session = await session_mgr.create_session(
+            nb, _new_visitor(request, response), _client_ip(request), req.notebook_digest)
+    except SessionLimitError as e:
+        raise HTTPException(429, str(e))
+    except NotebookUnavailable as e:
+        raise HTTPException(503, str(e))
+    except NotebookChanged as e:
+        raise HTTPException(409, str(e))
+    except Exception:
+        log.exception("Could not start a session for %s", nb.id)
+        raise HTTPException(503, "The notebook couldn't start. Try again later.")
+    return _public(session)
+
+
+@app.get("/api/sessions")
+async def list_sessions(request: Request):
+    return [_public(s) for s in session_mgr.list_sessions(request.cookies.get(VISITOR_COOKIE, ""))]
+
+
+@app.get("/api/sessions/{session_id}")
+async def get_session(session_id: str, request: Request):
+    return _public(_own_session(session_id, request))
+
+
 @app.delete("/api/sessions/{session_id}")
-async def delete_session(session_id: str):
-    if not await session_mgr.delete_session(session_id):
-        raise HTTPException(404, "Session not found")
+async def delete_session(session_id: str, request: Request):
+    await session_mgr.delete_session(_own_session(session_id, request).session_id)
     return {"deleted": True}
 
 
 @app.post("/api/sessions/{session_id}/interrupt")
-async def interrupt_session(session_id: str):
-    ok = await session_mgr.interrupt_kernel(session_id)
-    if not ok:
-        raise HTTPException(404, "Session not found or not running")
+async def interrupt_session(session_id: str, request: Request):
+    if not await session_mgr.interrupt_kernel(_own_session(session_id, request)):
+        raise HTTPException(409, "Session isn't running")
     return {"interrupted": True}
 
 
-@app.get("/api/sessions")
-async def list_sessions():
-    return [
-        {
-            "session_id": s.session_id,
-            "notebook_id": s.notebook_id,
-            "notebook_name": s.notebook_name,
-            "status": s.status,
-            "created_at": s.created_at.isoformat(),
-            "last_activity": s.last_activity.isoformat(),
-        }
-        for s in session_mgr.list_sessions()
-    ]
-
-
-# ── WebSocket kernel proxy ────────────────────────────────────────────────────
+# ── WebSocket ─────────────────────────────────────────────────────────────────
 
 @app.websocket("/ws/kernel/{session_id}")
 async def kernel_ws(websocket: WebSocket, session_id: str):
-    session = session_mgr.get_session(session_id)
-    if not session:
-        await websocket.close(code=4004, reason="Session not found")
+    # Browsers send cookies with cross-site WebSockets, so check who's asking.
+    if urlsplit(websocket.headers.get("origin", "")).netloc != websocket.headers.get("host"):
+        await websocket.close(code=4003, reason="Wrong origin")
         return
-    if session.status != "running":
-        await websocket.close(code=4003, reason=f"Session not ready: {session.status}")
+    session = session_mgr.get_session(session_id, websocket.cookies.get(VISITOR_COOKIE, ""))
+    if not session or session.status != "running":
+        await websocket.close(code=4004, reason="Session not found or not ready")
         return
-    await proxy_kernel_websocket(websocket, session, session_mgr)
+    await proxy_kernel_websocket(websocket, session)

@@ -23,17 +23,49 @@ notebooks:
     
 # ── Session defaults ──────────────────────────────────────────────────────────
 sessionDefaults:
-  image: "jupyter/minimal-notebook:latest"
+  # Used when sessionImages.repository is empty.
+  image: "quay.io/jupyter/minimal-notebook:2026-12-22"
+  gitImage: "alpine/git:v2.54.1"
   resources:
     limits:
       cpu: "1"
       memory: "2Gi"
+      ephemeralStorage: "5Gi"
     requests:
       cpu: "250m"
       memory: "512Mi"
-  idleTimeoutMinutes: 30
-  maxSessions: 20
-  kernelStartupTimeoutSeconds: 1800
+  # Keep sessions on nodes with room, e.g. kubernetes.io/hostname: big-node
+  nodeSelector: {}
+  idleTimeoutMinutes: 15
+  maxLifetimeMinutes: 120
+  kernelStartupTimeoutSeconds: 900
+  # Across all visitors. The chart also caps the namespace's session pods.
+  maxSessions: 6
+  # Starting one more ends the visitor's oldest.
+  maxSessionsPerVisitor: 1
+  maxSessionsPerIp: 3
+  startsPerIpPerHour: 20
+  # Header holding the visitor's address, set by the proxy in front
+  # (Cloudflare: CF-Connecting-IP). Empty: the connection's own address, which
+  # behind a proxy is the same for everyone.
+  clientIpHeader: ""
+
+# ── Session environment images ───────────────────────────────────────────────
+# .github/workflows/session-images.yaml builds one image per notebook repo with
+# repo2docker and pushes <repository>:<owner>-<name>-<ref>. It must be public.
+sessionImages:
+  repository: ""         # e.g. ghcr.io/gin-g/notebook-web/session
+
+# ── Session network ──────────────────────────────────────────────────────────
+# Session pods may reach DNS and the public internet, never these ranges.
+sessionNetwork:
+  blockedCidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+    - 127.0.0.0/8
 
 # ── Theme ─────────────────────────────────────────────────────────────────────
 theme:
@@ -60,32 +92,6 @@ image:
   repository: ghcr.io/gin-g/notebook-web
   tag: "cd28df9"
   pullPolicy: IfNotPresent
-
-# ── Session image pre-builder ─────────────────────────────────────────────────
-# On startup the app launches one repo2docker build Job per unique (repo, ref).
-# Built images are cached in a ConfigMap and reused across restarts.
-# Leave registry empty to disable pre-builds (sessions fall back to base image).
-build:
-  enabled: false
-  registry: ""           # e.g. ghcr.io/org/notebook-web/sessions
-  pushSecretName: ""     # K8s Secret with .dockerconfigjson for pushing images
-                         # kubectl create secret docker-registry ghcr-push \
-                         #   --docker-server=ghcr.io \
-                         #   --docker-username=<user> \
-                         #   --docker-password=<PAT> \
-                         #   -n <namespace>
-  buildkitServiceName: "" # defaults to <release>-buildkit-service
-
-# ── BuildKit service (subchart) ───────────────────────────────────────────────
-# Deployed alongside the app when build.enabled=true.
-# Full values reference: https://andrcuns.github.io/charts
-buildkit-service:
-  replicaCount: 1
-  service:
-    port: 1234
-
-# ── Kubernetes namespace for session pods ─────────────────────────────────────
-namespace: default
 
 # ── Notebook cache directory inside the app container ────────────────────────
 cacheDir: /tmp/notebook-cache
@@ -121,6 +127,8 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
   fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false

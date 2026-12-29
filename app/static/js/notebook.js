@@ -43,6 +43,7 @@
 
   const state = {
     nb:         null,   // raw .ipynb object
+    digest:     null,   // version of the notebook on this page
     cells:      [],     // { cellData, el, editorInstance, outputEl, promptEl }
     session:    null,   // { session_id, status }
     kernel:     null,   // KernelClient
@@ -69,42 +70,22 @@
       renderAllCells(nb, container);
       setStep('step-notebook', 'done');
 
-      // Resume an existing session if one was in progress (e.g. page reload after timeout)
-      const savedSessionId = sessionStorage.getItem(`session:${CFG.notebookId}`);
-      let session = null;
-      if (savedSessionId) {
-        const resp = await fetch(`/api/sessions/${savedSessionId}`);
-        if (resp.ok) {
-          const s = await resp.json();
-          if (s.status !== 'error' && s.status !== 'terminating') {
-            session = s;
-            setStep('step-pod', 'done');
-            setLoadingSub('Resuming existing session…');
-          } else {
-            sessionStorage.removeItem(`session:${CFG.notebookId}`);
-          }
-        } else {
-          // Session no longer exists (app restarted, pod reaped, etc.) — start fresh
-          sessionStorage.removeItem(`session:${CFG.notebookId}`);
-        }
-      }
-
-      if (!session) {
+      // Resume this browser's session if it has one for this version of the notebook
+      let session = await findSession();
+      if (session) {
+        setLoadingSub('Resuming existing session…');
+      } else {
         setStep('step-pod', 'active');
         setLoadingSub('Creating session pod…');
         session = await createSession();
-        sessionStorage.setItem(`session:${CFG.notebookId}`, session.session_id);
-        setStep('step-pod', 'done');
       }
+      setStep('step-pod', 'done');
       state.session = session;
 
       setStep('step-kernel', 'active');
       setLoadingSub('Waiting for kernel…');
       const slowTimer = setTimeout(() => {
-        const msg = session.image_ready
-          ? 'Almost there — waiting for the kernel to start…'
-          : 'This may take a few minutes — building the notebook environment for the first time…';
-        setLoadingSub(msg);
+        setLoadingSub('Still starting. The first run of a notebook can take a few minutes while its environment downloads…');
       }, 15000);
       await pollUntilRunning(session.session_id);
       clearTimeout(slowTimer);
@@ -133,7 +114,6 @@
       const nb = await fetchNotebook();
       renderAllCells(nb, container, /* readOnly= */ true);
       setKernelStatus('unknown', 'Preview');
-      if (typeof MathJax !== 'undefined') MathJax.typesetPromise([container]);
     } catch (e) {
       container.innerHTML = `<p style="color:#dc2626;padding:1rem">Failed to load notebook: ${e.message}</p>`;
     }
@@ -144,14 +124,24 @@
   async function fetchNotebook() {
     const resp = await fetch(`/api/notebooks/${CFG.notebookId}/ipynb`);
     if (!resp.ok) throw new Error(`Notebook fetch failed: ${resp.status}`);
+    state.digest = resp.headers.get('X-Notebook-Digest');
     return resp.json();
+  }
+
+  async function findSession() {
+    const resp = await fetch('/api/sessions');
+    if (!resp.ok) return null;
+    return (await resp.json()).find(s =>
+      s.notebook_id === CFG.notebookId
+      && s.notebook_digest === state.digest
+      && ['pending', 'starting', 'running'].includes(s.status));
   }
 
   async function createSession() {
     const resp = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ notebook_id: CFG.notebookId }),
+      body: JSON.stringify({ notebook_id: CFG.notebookId, notebook_digest: state.digest }),
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
@@ -165,13 +155,12 @@
     while (Date.now() < deadline) {
       const resp = await fetch(`/api/sessions/${sessionId}`);
       if (resp.status === 404) {
-        sessionStorage.removeItem(`session:${CFG.notebookId}`);
         throw new Error('Session no longer exists — please reload to start a new one');
       }
       if (!resp.ok) throw new Error('Session status check failed');
       const s = await resp.json();
       if (s.status === 'running') return s;
-      if (s.status === 'error')   throw new Error('Session failed to start');
+      if (s.status === 'error')   throw new Error(s.error || 'Session failed to start');
       await sleep(2000);
     }
     throw new Error('Timeout waiting for kernel');
@@ -188,7 +177,6 @@
       setKernelStatus('error', 'Disconnected');
       qs('#btn-run-all').disabled = true;
       qs('#btn-interrupt').disabled = true;
-      sessionStorage.removeItem(`session:${CFG.notebookId}`);
     };
     await kernel.connect(sessionId);
     state.kernel = kernel;
@@ -235,9 +223,7 @@
     wrapper.classList.add('markdown-cell');
     const source = getSource(cell);
     wrapper.innerHTML = marked.parse(source);
-    if (typeof MathJax !== 'undefined') {
-      MathJax.typesetPromise([wrapper]).catch(() => {});
-    }
+    typesetMath(wrapper);
   }
 
   function renderRawCell(cell, wrapper) {
@@ -271,18 +257,12 @@
         theme:             CFG.codeTheme || 'default',
         lineNumbers:       false,
         matchBrackets:     true,
-        autoCloseBrackets: true,
-        indentUnit:        4,
-        tabSize:           4,
-        indentWithTabs:    false,
         lineWrapping:      true,
-        extraKeys: {
-          'Shift-Enter': () => runCellByIdx(idx),
-          'Tab': (cm) => {
-            if (cm.somethingSelected()) cm.indentSelection('add');
-            else cm.replaceSelection('    ', 'end');
-          },
-        },
+        // Visitors can select and copy, not edit. The server never accepts
+        // code from the browser, so this is only the visible half.
+        readOnly:          true,
+        cursorBlinkRate:   -1,
+        extraKeys: { 'Shift-Enter': () => runCellByIdx(idx) },
       });
     } else {
       // Preview / fallback: plain <pre>
@@ -349,21 +329,22 @@
     if (!entry || entry.cellData.cell_type !== 'code') return;
     if (!state.kernel?.connected) return;
 
-    const source = entry.editorInstance
-      ? entry.editorInstance.getValue()
-      : getSource(entry.cellData);
-
-    if (!source.trim()) return;
+    if (!getSource(entry.cellData).trim()) return;
+    if (entry.busy) return;
+    entry.busy = true;
 
     // Clear existing outputs
     entry.outputEl.innerHTML = '';
     entry.cellData.outputs = [];
     setPromptState(entry, '*', true);
-    entry.el.className = 'cell cell-running';
+    entry.el.className = 'cell code-cell cell-running';
 
-    await executeCode(source, entry);
-
-    entry.el.className = 'cell';
+    try {
+      await executeCell(idx, entry);
+    } finally {
+      entry.busy = false;
+      entry.el.classList.remove('cell-running');
+    }
   }
 
   async function runAll_handler() {
@@ -375,27 +356,27 @@
     }
   }
 
-  function executeCode(code, entry) {
+  function executeCell(idx, entry) {
     return new Promise((resolve) => {
-      state.kernel.execute(code, {
+      state.kernel.runCell(idx, {
         stream: (msg) => {
           const el = Renderers.renderStream(msg.content);
           if (el) appendOrMergeStream(entry.outputEl, el, msg.content.name);
         },
         display_data: (msg) => {
           const el = Renderers.renderDisplayData(msg.content);
-          if (el) { entry.outputEl.appendChild(el); triggerMathJax(entry.outputEl); }
+          if (el) { entry.outputEl.appendChild(el); typesetMath(entry.outputEl); }
         },
         execute_result: (msg) => {
           const el = Renderers.renderExecuteResult(msg.content);
-          if (el) { entry.outputEl.appendChild(el); triggerMathJax(entry.outputEl); }
+          if (el) { entry.outputEl.appendChild(el); typesetMath(entry.outputEl); }
         },
         error: (msg) => {
           const el = Renderers.renderError(msg.content);
-          if (el) { entry.outputEl.appendChild(el); entry.el.className = 'cell cell-error'; }
+          if (el) { entry.outputEl.appendChild(el); entry.el.classList.add('cell-error'); }
         },
         onDone: (msg) => {
-          const ec = msg.content?.execution_count;
+          const ec = msg?.content?.execution_count;
           setPromptState(entry, ec ?? ' ', false);
           resolve(msg);
         },
@@ -418,10 +399,15 @@
     outputEl.appendChild(newEl);
   }
 
-  function triggerMathJax(el) {
-    if (typeof MathJax !== 'undefined') {
-      MathJax.typesetPromise([el]).catch(() => {});
-    }
+  // MathJax downloads in the background. Until it's ready, window.MathJax is
+  // only its settings, so wait rather than calling it.
+  const mathReady = new Promise((resolve) => {
+    if (window.MathJax?.typesetPromise) resolve();
+    else document.getElementById('mathjax-script')?.addEventListener('load', resolve);
+  });
+
+  function typesetMath(el) {
+    mathReady.then(() => MathJax.typesetPromise([el])).catch(() => {});
   }
 
   // ── Prompt state helpers ──────────────────────────────────────────────────
@@ -453,7 +439,6 @@
         if (state.session) {
           await fetch(`/api/sessions/${state.session.session_id}`, { method: 'DELETE' }).catch(() => {});
         }
-        sessionStorage.removeItem(`session:${CFG.notebookId}`);
         location.href = '/';
       });
     }

@@ -1,7 +1,7 @@
 /**
  * kernel.js — Jupyter kernel WebSocket client.
  *
- * Implements the Jupyter messaging protocol v5.
+ * Asks for cells by number and dispatches the Jupyter messages that come back.
  * Connects to the FastAPI WebSocket proxy at /ws/kernel/{sessionId}.
  *
  * Exposed as window.KernelClient.
@@ -16,16 +16,11 @@ window.KernelClient = (function () {
     });
   }
 
-  function isoNow() {
-    return new Date().toISOString();
-  }
-
   class KernelClient {
     constructor() {
       this._ws            = null;
       this._sessionId     = null;   // our app session ID (used in WS URL)
-      this._clientSession = uuid4(); // Jupyter session UUID (per-connection)
-      this._pending       = new Map(); // msg_id → {callbacks, timer}
+      this._pending       = new Map(); // msg_id → {callbacks}
       this.kernelStatus   = 'unknown';
       this.onStatusChange = null;  // (status: string) => void
       this.onDisconnect   = null;  // (event) => void
@@ -67,56 +62,15 @@ window.KernelClient = (function () {
       return this._ws !== null && this._ws.readyState === WebSocket.OPEN;
     }
 
-    // ── Send messages ─────────────────────────────────────────────────
+    // ── Run a cell ────────────────────────────────────────────────────
+    //
+    // Only the cell's number is sent. The server has the code.
 
-    execute(code, callbacks = {}, opts = {}) {
-      const msgId = uuid4();
-      const msg   = this._makeMsg('execute_request', {
-        code,
-        silent:           opts.silent  ?? false,
-        store_history:    opts.history ?? true,
-        user_expressions: {},
-        allow_stdin:      false,
-        stop_on_error:    opts.stopOnError ?? true,
-      });
-
-      this._pending.set(msg.header.msg_id, { callbacks, timer: null });
-      this._send(msg);
-      return msg.header.msg_id;
-    }
-
-    kernelInfo() {
-      const msg = this._makeMsg('kernel_info_request', {});
-      return new Promise((resolve, reject) => {
-        this._pending.set(msg.header.msg_id, {
-          callbacks: { kernel_info_reply: (m) => resolve(m.content) },
-        });
-        this._send(msg);
-      });
-    }
-
-    // ── Message building ──────────────────────────────────────────────
-
-    _makeMsg(msgType, content) {
-      return {
-        header: {
-          msg_id:   uuid4(),
-          msg_type: msgType,
-          session:  this._clientSession,
-          username: 'user',
-          version:  '5.3',
-          date:     isoNow(),
-        },
-        parent_header: {},
-        metadata:      {},
-        content,
-        channel:       'shell',
-      };
-    }
-
-    _send(msg) {
+    runCell(cell, callbacks = {}) {
       if (!this.connected) throw new Error('Kernel not connected');
-      this._ws.send(JSON.stringify(msg));
+      const id = uuid4();
+      this._pending.set(id, { callbacks });
+      this._ws.send(JSON.stringify({ run: cell, id }));
     }
 
     // ── Message dispatch ──────────────────────────────────────────────
@@ -147,6 +101,9 @@ window.KernelClient = (function () {
 
     _onClose(event) {
       this._ws = null;
+      // Nothing more is coming: finish the cells that were waiting.
+      for (const { callbacks } of this._pending.values()) callbacks.onDone?.(null);
+      this._pending.clear();
       this.kernelStatus = 'error';
       if (this.onStatusChange) this.onStatusChange('error');
       if (this.onDisconnect) this.onDisconnect(event);

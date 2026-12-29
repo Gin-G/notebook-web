@@ -1,10 +1,8 @@
 name: Validate
 
+# Called by build.yaml, so nothing is published unless this passes.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_call:
 
 jobs:
   helm-lint:
@@ -29,8 +27,8 @@ jobs:
             --set image.tag=test \
             > /dev/null
 
-  python-check:
-    name: Python type check + import test
+  test:
+    name: Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -40,21 +38,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
-      - name: Install dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
+      - run: pip install -r requirements-dev.txt
 
-      - name: Check syntax (py_compile)
-        run: |
-          python -m py_compile app/config.py
-          python -m py_compile app/notebook_fetcher.py
-          python -m py_compile app/session_manager.py
-          python -m py_compile app/kernel_proxy.py
-          python -m py_compile app/main.py
-
-      - name: Import check
-        run: python -c "from app.config import load_config; print('config OK')"
-        env:
-          CONFIG_PATH: chart/values.yaml
+      - run: python -m pytest
