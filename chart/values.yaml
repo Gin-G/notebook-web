@@ -90,7 +90,7 @@ ingress:
 # ── Application image ─────────────────────────────────────────────────────────
 image:
   repository: ghcr.io/gin-g/notebook-web
-  tag: "271bfd0"
+  tag: "8809df7"
   pullPolicy: IfNotPresent
 
 # ── Notebook cache directory inside the app container ────────────────────────
