@@ -1,6 +1,7 @@
 """The browser can run the notebook's cells and nothing else."""
 import json
 import socket
+import subprocess
 import time
 import uuid
 
@@ -102,6 +103,18 @@ def test_a_real_kernel_runs_only_the_published_cells(running, gallery):
         with pytest.raises(WebSocketDisconnect):
             with connect(*args) as ws:
                 ws.receive_json()
+
+
+def test_the_browser_hears_about_a_crash(running):
+    browser, session_id = running
+    with connect(browser, session_id) as ws:
+        ws.send_text(json.dumps({"run": 3, "id": ID}))
+        while True:
+            msg = ws.receive_json()
+            if msg["msg_type"] == "status" and msg["content"]["execution_state"] == "restarting":
+                break
+    # What kernel.js does with that.
+    subprocess.run(["node", "tests/kernel_client.test.cjs"], check=True)
 
 
 def test_interrupt_stops_a_running_cell(running):

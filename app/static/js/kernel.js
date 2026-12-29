@@ -83,6 +83,15 @@ window.KernelClient = (function () {
       if (msgType === 'status') {
         this.kernelStatus = msg.content?.execution_state ?? 'unknown';
         if (this.onStatusChange) this.onStatusChange(this.kernelStatus);
+        // Jupyter replaces a crashed kernel by itself, and never answers the
+        // cells it was running.
+        if (['restarting', 'autorestarting', 'dead'].includes(this.kernelStatus)) {
+          this._abandonPending({
+            ename: 'The kernel crashed',
+            evalue: 'It may have run out of memory. Everything it had loaded is gone, so run the notebook again from the top.',
+            traceback: [],
+          });
+        }
         return;
       }
 
@@ -99,11 +108,19 @@ window.KernelClient = (function () {
       }
     }
 
+    // No more replies are coming: finish the cells that were waiting.
+    _abandonPending(error) {
+      const waiting = [...this._pending.values()];
+      this._pending.clear();
+      for (const { callbacks } of waiting) {
+        if (error) callbacks.error?.({ content: error });
+        callbacks.onDone?.(null);
+      }
+    }
+
     _onClose(event) {
       this._ws = null;
-      // Nothing more is coming: finish the cells that were waiting.
-      for (const { callbacks } of this._pending.values()) callbacks.onDone?.(null);
-      this._pending.clear();
+      this._abandonPending();
       this.kernelStatus = 'error';
       if (this.onStatusChange) this.onStatusChange('error');
       if (this.onDisconnect) this.onDisconnect(event);

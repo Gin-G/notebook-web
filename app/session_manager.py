@@ -144,7 +144,7 @@ class SessionManager:
                 active_deadline_seconds=sd.maxLifetimeMinutes * 60 + sd.kernelStartupTimeoutSeconds,
                 automount_service_account_token=False,
                 enable_service_links=False,
-                node_selector=sd.nodeSelector or None,
+                node_selector={**sd.nodeSelector, **notebook.nodeSelector} or None,
                 security_context=k8s.V1PodSecurityContext(
                     run_as_non_root=True,
                     run_as_user=1000,

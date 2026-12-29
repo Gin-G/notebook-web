@@ -4,12 +4,14 @@ Environment images for the notebook repos in a catalog (a chart values file).
 
     build_session_images.py list CATALOG                     JSON for a CI matrix
     build_session_images.py build REPO REF IMAGE [PYTHON]    build with repo2docker, push
+    build_session_images.py check IMAGE PATH...              run the notebooks in an image
 
 CATALOG is a path or an https URL. IMAGE names come from app/images.py, the
 same code the gallery uses to choose what to run.
 """
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -35,8 +37,10 @@ def list_images(catalog: str) -> list:
     for nb in data.get("notebooks") or []:
         if not nb.get("image"):
             repo, ref = nb["repo"], nb.get("ref", "main")
-            found[session_image(repository, repo, ref)] = {
-                "repo": repo, "ref": ref, "python": str(nb.get("python", ""))}
+            entry = found.setdefault(session_image(repository, repo, ref), {
+                "repo": repo, "ref": ref, "python": "", "paths": ""})
+            entry["python"] = str(nb.get("python") or entry["python"])
+            entry["paths"] = f"{entry['paths']} {shlex.quote(nb['path'])}".strip()
     return [{"image": image, **source} for image, source in found.items()]
 
 
@@ -72,10 +76,40 @@ def build(repo: str, ref: str, image: str, python: str = "") -> None:
         subprocess.run([*command, checkout], check=True)
 
 
+# Runs inside the image, where repo2docker left a copy of the repo.
+CHECK = """
+import pathlib, sys, nbformat
+from nbclient import NotebookClient
+files = []
+for path in map(pathlib.Path, sys.argv[1:]):
+    files += sorted(path.rglob("*.ipynb")) if path.is_dir() else [path]
+failed = not files
+for file in files:
+    if ".ipynb_checkpoints" in file.parts: continue
+    try:
+        NotebookClient(nbformat.read(file, 4), timeout=600,
+                       resources={"metadata": {"path": str(file.parent)}}).execute()
+        print("ok    ", file, flush=True)
+    except Exception as error:
+        failed = True
+        print("FAILED", file, str(error)[-1500:], sep="\\n", flush=True)
+sys.exit(failed)
+"""
+
+
+def check(image: str, paths: list) -> None:
+    """Fail unless every notebook runs without errors, locked down like a session pod."""
+    sys.exit(subprocess.run(
+        ["docker", "run", "--rm", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+         "--memory=4g", image, "python", "-c", CHECK, *paths]).returncode)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["list"] and len(sys.argv) == 3:
         print(json.dumps(list_images(sys.argv[2])))
     elif sys.argv[1:2] == ["build"] and len(sys.argv) in (5, 6):
         build(*sys.argv[2:])
+    elif sys.argv[1:2] == ["check"] and len(sys.argv) > 3:
+        check(sys.argv[2], sys.argv[3:])
     else:
         sys.exit(__doc__)

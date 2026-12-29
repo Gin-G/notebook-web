@@ -21,7 +21,7 @@ Project status, goals and the open to-do list live in [IDEA.md](IDEA.md). The Id
 - `app/notebook_fetcher.py` – clones repos into `cacheDir`, reads notebooks, renders previews
 - `app/templates/`, `app/static/{css,js}/` – UI (`notebook.js`, `kernel.js`, `renderers.js`)
 - `chart/` – Helm chart; `chart/values.yaml` is also the notebook catalog and the local-dev config
-- `scripts/build_session_images.py` – lists and builds session images; run by `session-images.yaml`
+- `scripts/build_session_images.py` – lists and builds session images, and checks that the listed notebooks run; run by `session-images.yaml`
 - `tests/` – pytest suite; `test_kernel.py` uses a real Jupyter server
 
 ## Setup

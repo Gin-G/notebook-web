@@ -2,8 +2,9 @@ import json
 import subprocess
 import sys
 
-from app.config import AppConfig
+from app.config import AppConfig, NotebookEntry
 from app.images import session_image
+from app.notebook_fetcher import discover_notebooks
 from scripts.build_session_images import pin_python
 from tests.conftest import start
 
@@ -27,6 +28,14 @@ def test_session_pods_are_locked_down(gallery, cluster):
     assert pod.metadata.labels["notebook-gallery/role"] == "session"
 
 
+def test_a_folder_passes_its_settings_to_its_notebooks(tmp_path):
+    folder = NotebookEntry(name="F", repo="r", path="nbs", image="own:1", nodeSelector={"cpu": "new"})
+    (tmp_path / folder.id / "repo" / "nbs").mkdir(parents=True)
+    (tmp_path / folder.id / "repo" / "nbs" / "a.ipynb").write_text("{}")
+    [child] = discover_notebooks(folder, str(tmp_path))
+    assert (child.image, child.nodeSelector) == ("own:1", {"cpu": "new"})
+
+
 def test_image_names():
     repository = "ghcr.io/o/session"
     expected = f"{repository}:projectpythia-cesm-lens-aws-cookbook-main"
@@ -48,7 +57,8 @@ def test_ci_lists_the_images_the_gallery_runs(tmp_path):
     out = subprocess.run([sys.executable, "scripts/build_session_images.py", "list", str(catalog)],
                          check=True, capture_output=True, text=True).stdout
     assert json.loads(out) == [
-        {"image": "ghcr.io/o/session:x-y-main", "repo": "https://github.com/x/y.git", "ref": "main", "python": ""}]
+        {"image": "ghcr.io/o/session:x-y-main", "repo": "https://github.com/x/y.git", "ref": "main", "python": "",
+         "paths": "a.ipynb b.ipynb"}]
 
 
 def test_python_can_be_pinned():
