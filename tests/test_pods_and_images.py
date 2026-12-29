@@ -4,6 +4,7 @@ import sys
 
 from app.config import AppConfig
 from app.images import session_image
+from scripts.build_session_images import pin_python
 from tests.conftest import start
 
 
@@ -47,7 +48,14 @@ def test_ci_lists_the_images_the_gallery_runs(tmp_path):
     out = subprocess.run([sys.executable, "scripts/build_session_images.py", "list", str(catalog)],
                          check=True, capture_output=True, text=True).stdout
     assert json.loads(out) == [
-        {"image": "ghcr.io/o/session:x-y-main", "repo": "https://github.com/x/y.git", "ref": "main"}]
+        {"image": "ghcr.io/o/session:x-y-main", "repo": "https://github.com/x/y.git", "ref": "main", "python": ""}]
+
+
+def test_python_can_be_pinned():
+    loose = "dependencies:\n  - python>=3.11\n  - python-dateutil\n  - ipython\n  - pip\n"
+    assert pin_python(loose, "3.12") == loose.replace("python>=3.11", "python=3.12")
+    assert pin_python("name: x\ndependencies:\n  - numpy\n", "3.12") == (
+        "name: x\ndependencies:\n  - python=3.12\n  - numpy\n")
 
 
 def test_chart_values_are_valid_settings():

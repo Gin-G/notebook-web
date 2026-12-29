@@ -2,15 +2,17 @@
 """
 Environment images for the notebook repos in a catalog (a chart values file).
 
-    build_session_images.py list CATALOG            JSON for a CI matrix
-    build_session_images.py build REPO REF IMAGE    build with repo2docker, push
+    build_session_images.py list CATALOG                     JSON for a CI matrix
+    build_session_images.py build REPO REF IMAGE [PYTHON]    build with repo2docker, push
 
 CATALOG is a path or an https URL. IMAGE names come from app/images.py, the
 same code the gallery uses to choose what to run.
 """
 import json
+import re
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -33,21 +35,47 @@ def list_images(catalog: str) -> list:
     for nb in data.get("notebooks") or []:
         if not nb.get("image"):
             repo, ref = nb["repo"], nb.get("ref", "main")
-            found[session_image(repository, repo, ref)] = {"repo": repo, "ref": ref}
+            found[session_image(repository, repo, ref)] = {
+                "repo": repo, "ref": ref, "python": str(nb.get("python", ""))}
     return [{"image": image, **source} for image, source in found.items()]
 
 
-def build(repo: str, ref: str, image: str) -> None:
+def pin_python(environment: str, version: str) -> str:
+    """The environment.yml text with its python dependency set to version."""
+    text, found = re.subn(r"""^(\s*-\s*)["']?python(?![\w.-]).*$""", rf"\g<1>python={version}",
+                          environment, flags=re.M)
+    if not found:
+        text, found = re.subn(r"^dependencies:[^\n]*$", f"dependencies:\n  - python={version}",
+                              environment, flags=re.M)
+    if not found:
+        sys.exit("environment.yml has no dependencies to pin python in")
+    return text
+
+
+def build(repo: str, ref: str, image: str, python: str = "") -> None:
     # Session pods run as uid 1000 whatever the build machine's user is.
-    subprocess.run(
-        ["jupyter-repo2docker", "--no-run", "--push", "--user-id=1000", "--user-name=jovyan",
-         f"--image-name={image}", f"--ref={ref}", repo], check=True)
+    command = ["jupyter-repo2docker", "--no-run", "--push", "--user-id=1000",
+               "--user-name=jovyan", f"--image-name={image}"]
+    if not python:
+        subprocess.run([*command, f"--ref={ref}", repo], check=True)
+        return
+    # repo2docker starts from its own default Python unless environment.yml
+    # names an exact version, and conda can fail when a loose requirement such
+    # as python>=3.11 then moves it.
+    with tempfile.TemporaryDirectory() as checkout:
+        subprocess.run(["git", "clone", "--quiet", "--depth=1", "--recurse-submodules",
+                        f"--branch={ref}", repo, checkout], check=True)
+        # The same places, in the same order, as repo2docker.
+        folder = next((d for d in ("binder", ".binder") if (Path(checkout) / d).is_dir()), ".")
+        environment = Path(checkout) / folder / "environment.yml"
+        environment.write_text(pin_python(environment.read_text(), python))
+        subprocess.run([*command, checkout], check=True)
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["list"] and len(sys.argv) == 3:
         print(json.dumps(list_images(sys.argv[2])))
-    elif sys.argv[1:2] == ["build"] and len(sys.argv) == 5:
+    elif sys.argv[1:2] == ["build"] and len(sys.argv) in (5, 6):
         build(*sys.argv[2:])
     else:
         sys.exit(__doc__)

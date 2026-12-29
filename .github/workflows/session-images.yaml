@@ -58,4 +58,5 @@ jobs:
           REPO: ${{ matrix.repo }}
           REF: ${{ matrix.ref }}
           IMAGE: ${{ matrix.image }}
-        run: python scripts/build_session_images.py build "$REPO" "$REF" "$IMAGE"
+          PYTHON: ${{ matrix.python }}
+        run: python scripts/build_session_images.py build "$REPO" "$REF" "$IMAGE" "$PYTHON"
