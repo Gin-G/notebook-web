@@ -169,7 +169,8 @@
   async function connectKernel(sessionId) {
     const kernel = new KernelClient();
     kernel.onStatusChange = (status) => {
-      const labels = { idle: 'Idle', busy: 'Busy', starting: 'Starting', error: 'Error' };
+      const labels = { idle: 'Idle', busy: 'Busy', starting: 'Starting', error: 'Error',
+                       restarting: 'Restarting', autorestarting: 'Restarting', dead: 'Stopped' };
       setKernelStatus(status, labels[status] ?? status);
       qs('#btn-interrupt').disabled = status !== 'busy';
     };
@@ -340,7 +341,7 @@
     entry.el.className = 'cell code-cell cell-running';
 
     try {
-      await executeCell(idx, entry);
+      return await executeCell(idx, entry);
     } finally {
       entry.busy = false;
       entry.el.classList.remove('cell-running');
@@ -351,7 +352,8 @@
     for (let i = 0; i < state.cells.length; i++) {
       const entry = state.cells[i];
       if (entry.cellData.cell_type === 'code') {
-        await runCellByIdx(i);
+        // null: the kernel crashed or disconnected, so the rest can't work.
+        if (await runCellByIdx(i) === null) return;
       }
     }
   }

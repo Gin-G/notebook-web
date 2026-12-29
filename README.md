@@ -43,10 +43,12 @@ You still decide what runs: code comes from the repos in your catalog, including
        tags: ["python", "pandas"]
    ```
 
-2. Run the **Session images** workflow (Actions tab). It also runs weekly to pick up environment changes. It reads the catalog at the URL in the `CATALOG_URL` repository variable, or the default in `session-images.yaml`.
+2. Run the **Session images** workflow (Actions tab). It also runs weekly to pick up environment changes. After building, it runs every listed notebook and fails if one has errors: take that notebook off the list. It reads the catalog at the URL in the `CATALOG_URL` repository variable, or the default in `session-images.yaml`.
 3. The first time only: make the `session` package public in its GitHub package settings, so the cluster can pull it.
 
 If a build fails because the repo's `environment.yml` leaves Python open (`python>=3.11`), add `python: "3.12"` to the notebook's entry.
+
+If a notebook's libraries need a newer CPU than some of your nodes have (the kernel crashes on import), give its entry a `nodeSelector:`, which is added to `sessionDefaults.nodeSelector`.
 
 Until its image exists, launching the notebook shows an error. To use an image you built yourself, set `image:` on the notebook.
 

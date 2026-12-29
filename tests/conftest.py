@@ -72,6 +72,7 @@ def repo(tmp_path):
         nbformat.v4.new_markdown_cell("# Analysis"),
         nbformat.v4.new_code_cell("print(open('data.txt').read())"),
         nbformat.v4.new_code_cell("import time\nprint('sleeping', flush=True)\ntime.sleep(60)"),
+        nbformat.v4.new_code_cell("import os, signal\nos.kill(os.getpid(), signal.SIGILL)"),
     ])
     nbformat.write(nb, root / "notebooks" / "analysis.ipynb")
     git(root, "init", "-q", "-b", "main")

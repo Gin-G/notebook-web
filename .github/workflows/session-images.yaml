@@ -60,3 +60,12 @@ jobs:
           IMAGE: ${{ matrix.image }}
           PYTHON: ${{ matrix.python }}
         run: python scripts/build_session_images.py build "$REPO" "$REF" "$IMAGE" "$PYTHON"
+      # The image is already published; a failure here says which notebooks to
+      # take off the list. PATHS is quoted for the shell by the list step.
+      - name: Run the listed notebooks
+        env:
+          IMAGE: ${{ matrix.image }}
+          PATHS: ${{ matrix.paths }}
+        run: |
+          mapfile -t paths < <(xargs -n1 <<< "$PATHS")
+          python scripts/build_session_images.py check "$IMAGE" "${paths[@]}"

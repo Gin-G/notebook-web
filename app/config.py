@@ -31,6 +31,7 @@ class NotebookEntry(BaseModel):
     tags: List[str] = []
     description: str = ""
     resources: Optional[Resources] = None
+    nodeSelector: Dict[str, str] = {}  # added to sessionDefaults.nodeSelector
     id: str = ""
     cacheId: str = ""  # cache directory key; set to parent id for notebooks expanded from a directory
 

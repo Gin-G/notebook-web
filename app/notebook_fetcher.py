@@ -74,10 +74,19 @@ async def async_sync_notebook(notebook: NotebookEntry, cache_dir: str) -> Option
     return await loop.run_in_executor(None, sync_notebook, notebook, cache_dir)
 
 
-def render_preview(nb_path: Path) -> str:
-    """Convert .ipynb to HTML body fragment (outputs stripped) for gallery preview."""
+def _read_notebook(nb_path: Path) -> nbformat.NotebookNode:
+    """The notebook, minus any YAML front matter (settings for Jupyter Book,
+    which would otherwise show as a heading). Cells keep their numbers."""
     with open(nb_path) as f:
         nb = nbformat.read(f, as_version=4)
+    if nb.cells and nb.cells[0].cell_type in ("markdown", "raw"):
+        nb.cells[0].source = re.sub(r"\A---[ \t]*\n(?:.*\n)*?---[ \t]*(?:\n|\Z)", "", nb.cells[0].source)
+    return nb
+
+
+def render_preview(nb_path: Path) -> str:
+    """Convert .ipynb to HTML body fragment (outputs stripped) for gallery preview."""
+    nb = _read_notebook(nb_path)
 
     exporter = HTMLExporter()
     exporter.exclude_input_prompt = True
@@ -96,8 +105,7 @@ def get_notebook_json(notebook: NotebookEntry, cache_dir: str) -> Optional[dict]
     nb_path = notebook_path(notebook, cache_dir)
     if not nb_path.exists():
         return None
-    with open(nb_path) as f:
-        return nbformat.read(f, as_version=4)
+    return _read_notebook(nb_path)
 
 
 def notebook_commit(notebook: NotebookEntry, cache_dir: str) -> str:
@@ -154,6 +162,8 @@ def discover_notebooks(notebook: NotebookEntry, cache_dir: str) -> List[Notebook
             tags=notebook.tags,
             description=notebook.description,
             resources=notebook.resources,
+            image=notebook.image,
+            nodeSelector=notebook.nodeSelector,
         ))
 
     if not children:
