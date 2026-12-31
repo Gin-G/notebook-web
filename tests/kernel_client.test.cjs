@@ -25,3 +25,15 @@ for (const state of ['restarting', 'dead']) {
   kernel._onMessage(status(state));
   assert.deepEqual(events, ['The kernel crashed', null]);
 }
+
+// Output that arrives after the reply still counts; done means idle too.
+{
+  const { kernel, sent } = client();
+  const events = [];
+  kernel.runCell(1, { stream: (m) => events.push(m.content.text), onDone: (m) => events.push(m.content.status) });
+  const from = (msg_type, content) => ({ header: { msg_type }, parent_header: { msg_id: sent[0].id }, content });
+  kernel._onMessage(from('execute_reply', { status: 'ok' }));
+  kernel._onMessage(from('stream', { text: 'late' }));
+  kernel._onMessage(from('status', { execution_state: 'idle' }));
+  assert.deepEqual(events, ['late', 'ok']);
+}

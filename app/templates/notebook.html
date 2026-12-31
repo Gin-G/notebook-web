@@ -88,6 +88,7 @@
 window.NB_CONFIG = {
   notebookId:   {{ notebook.id   | tojson }},
   notebookName: {{ notebook.name | tojson }},
+  filesUrl:     {{ files_url | tojson }},
   codeTheme:    {{ theme.codeTheme | tojson }},
   previewMode:  {{ 'true' if preview_mode else 'false' }},
 };
@@ -111,6 +112,7 @@ window.MathJax = {
 
 {# ── App scripts ── #}
 <script src="/static/js/renderers.js"></script>
+<script src="/static/js/widgets.js"></script>
 <script src="/static/js/kernel.js"></script>
 <script src="/static/js/notebook.js"></script>
 {% endblock %}

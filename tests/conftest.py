@@ -1,6 +1,8 @@
 """A gallery with one real git repo, a fake Kubernetes API and, for the kernel
 tests, a real Jupyter server standing in for the session pod."""
+import base64
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +19,50 @@ from app import kernel_proxy, main, session_manager
 from app.config import AppConfig
 
 NOTEBOOK_ID = "demo-analysis"
+PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+# One of each kind of control, saying what it was set to.
+CONTROLS = """
+import ipywidgets as w
+from IPython.display import HTML, clear_output, display
+made = {
+    "slider": w.FloatSlider(value=0.5, min=0, max=1, step=0.1, description="slider", continuous_update=False),
+    "log": w.FloatLogSlider(value=10, min=0, max=4, step=1, description="log"),
+    "span": w.IntRangeSlider(value=[2, 5], min=0, max=10, description="span"),
+    "stop": w.SelectionSlider(options=["low", "mid", "high"], value="low", description="stop"),
+    "count": w.BoundedIntText(value=0, min=0, max=100, description="count"),
+    "check": w.Checkbox(value=False, description="check", indent=False),
+    "pick": w.Dropdown(options=[("One", 1), ("Two", 2)], description="pick"),
+    "many": w.SelectMultiple(options=["a", "b", "c"], description="many"),
+    "radio": w.RadioButtons(options=["x", "y"], description="radio"),
+    "modes": w.ToggleButtons(options=["fast", "slow"], description="modes"),
+    "toggle": w.ToggleButton(description="toggle"),
+}
+words = w.Text("typed", description="words")
+log, early, button = w.Output(), w.Output(), w.Button(description="Go", button_style="primary")
+def changed(change):
+    with log:
+        clear_output(wait=True)
+        print("now", change["owner"].description, change["new"])
+for control in made.values():
+    control.observe(changed, names="value")
+clicks = []
+def clicked(b):
+    clicks.append(1)
+    print("outside")
+    with log:
+        log.clear_output(wait=True)
+        display(HTML("<b class='clicked'>clicked %d</b><img src='../images/pixel.png'>" % len(clicks)))
+    if len(clicks) == 2:
+        raise ValueError("second click")
+button.on_click(clicked)
+with early:
+    print("before it was shown")
+play, follower = w.Play(min=0, max=3, interval=60), w.IntSlider(max=3, description="follower")
+w.jslink((play, "value"), (follower, "value"))
+tabs = w.Tab([w.Label("first page"), w.Label("second page")], titles=["A", "B"])
+display(w.VBox([w.HTML("<h3>Controls</h3>"), *made.values(), words, w.HBox([button, play]), follower, early, log, tabs]))
+"""
 
 
 class FakeCluster:
@@ -58,6 +104,12 @@ class FakeCluster:
             p.terminate()
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def git(cwd, *args):
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
                    cwd=cwd, check=True, capture_output=True)
@@ -67,12 +119,21 @@ def git(cwd, *args):
 def repo(tmp_path):
     root = tmp_path / "source"
     (root / "notebooks").mkdir(parents=True)
+    (root / "images").mkdir()
+    (root / "images" / "pixel.png").write_bytes(PIXEL)
+    (root / "images" / "drawing.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    (root / "images" / "secret.png").symlink_to("/etc/passwd")
     (root / "notebooks" / "data.txt").write_text("from the repo")
     nb = nbformat.v4.new_notebook(cells=[
         nbformat.v4.new_markdown_cell("# Analysis"),
         nbformat.v4.new_code_cell("print(open('data.txt').read())"),
         nbformat.v4.new_code_cell("import time\nprint('sleeping', flush=True)\ntime.sleep(60)"),
         nbformat.v4.new_code_cell("import os, signal\nos.kill(os.getpid(), signal.SIGILL)"),
+        nbformat.v4.new_code_cell(
+            "from ipywidgets import interact, IntSlider\n"
+            "@interact(n=IntSlider(3, 0, 10))\ndef square(n):\n    print(n * n)"),
+        nbformat.v4.new_code_cell(CONTROLS),
+        nbformat.v4.new_markdown_cell("![pixel](../images/pixel.png)"),
     ])
     nbformat.write(nb, root / "notebooks" / "analysis.ipynb")
     git(root, "init", "-q", "-b", "main")
@@ -97,8 +158,7 @@ def settings():
 
 
 @pytest.fixture
-def gallery(monkeypatch, tmp_path, repo, cluster, settings):
-    """Start the app; call it to get another visitor's browser."""
+def catalog(monkeypatch, tmp_path, repo, cluster, settings):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({
         "cacheDir": str(tmp_path / "cache"),
@@ -107,6 +167,19 @@ def gallery(monkeypatch, tmp_path, repo, cluster, settings):
         "sessionDefaults": {"clientIpHeader": "CF-Connecting-IP", **settings},
     }))
     monkeypatch.setenv("CONFIG_PATH", str(path))
+
+
+@pytest.fixture
+def kernels(cluster, monkeypatch):
+    """Let session pods start: each is a Jupyter server on this computer."""
+    cluster.jupyter_port = free_port()
+    for module in (session_manager, kernel_proxy):
+        monkeypatch.setattr(module, "JUPYTER_PORT", cluster.jupyter_port)
+
+
+@pytest.fixture
+def gallery(catalog):
+    """Start the app; call it to get another visitor's browser."""
     with TestClient(main.app) as started:
         def visitor(ip="203.0.113.1"):
             browser = TestClient(main.app, headers={"CF-Connecting-IP": ip})

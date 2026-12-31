@@ -180,6 +180,7 @@
       qs('#btn-interrupt').disabled = true;
     };
     await kernel.connect(sessionId);
+    Widgets.attach(kernel);
     state.kernel = kernel;
   }
 
@@ -223,8 +224,8 @@
   function renderMarkdownCell(cell, wrapper) {
     wrapper.classList.add('markdown-cell');
     const source = getSource(cell);
-    wrapper.innerHTML = marked.parse(source);
-    typesetMath(wrapper);
+    Renderers.setHtml(wrapper, marked.parse(source));
+    Renderers.typesetMath(wrapper);
   }
 
   function renderRawCell(cell, wrapper) {
@@ -335,7 +336,8 @@
     entry.busy = true;
 
     // Clear existing outputs
-    entry.outputEl.innerHTML = '';
+    entry.outputs = new Renderers.OutputArea(entry.outputEl);
+    entry.outputEl.replaceChildren();
     entry.cellData.outputs = [];
     setPromptState(entry, '*', true);
     entry.el.className = 'cell code-cell cell-running';
@@ -353,29 +355,21 @@
       const entry = state.cells[i];
       if (entry.cellData.cell_type === 'code') {
         // null: the kernel crashed or disconnected, so the rest can't work.
-        if (await runCellByIdx(i) === null) return;
+        // After an error it seldom does either, as when a control needs using first.
+        const reply = await runCellByIdx(i);
+        if (reply === null || reply?.content?.status === 'error') return;
       }
     }
   }
 
   function executeCell(idx, entry) {
+    const show = msg => entry.outputs.add(msg);
     return new Promise((resolve) => {
       state.kernel.runCell(idx, {
-        stream: (msg) => {
-          const el = Renderers.renderStream(msg.content);
-          if (el) appendOrMergeStream(entry.outputEl, el, msg.content.name);
-        },
-        display_data: (msg) => {
-          const el = Renderers.renderDisplayData(msg.content);
-          if (el) { entry.outputEl.appendChild(el); typesetMath(entry.outputEl); }
-        },
-        execute_result: (msg) => {
-          const el = Renderers.renderExecuteResult(msg.content);
-          if (el) { entry.outputEl.appendChild(el); typesetMath(entry.outputEl); }
-        },
+        stream: show, display_data: show, execute_result: show, clear_output: show,
         error: (msg) => {
-          const el = Renderers.renderError(msg.content);
-          if (el) { entry.outputEl.appendChild(el); entry.el.classList.add('cell-error'); }
+          show(msg);
+          entry.el.classList.add('cell-error');
         },
         onDone: (msg) => {
           const ec = msg?.content?.execution_count;
@@ -384,32 +378,6 @@
         },
       });
     });
-  }
-
-  // Merge consecutive stream outputs of the same name into a single <pre>
-  // to avoid flickering and excessive DOM nodes.
-  function appendOrMergeStream(outputEl, newEl, streamName) {
-    const last = outputEl.lastElementChild;
-    const cls  = streamName === 'stderr' ? 'output-stderr' : 'output-stdout';
-    if (last) {
-      const pre = last.querySelector(`.${cls}`);
-      if (pre) {
-        pre.innerHTML += newEl.querySelector(`.${cls}`)?.innerHTML ?? '';
-        return;
-      }
-    }
-    outputEl.appendChild(newEl);
-  }
-
-  // MathJax downloads in the background. Until it's ready, window.MathJax is
-  // only its settings, so wait rather than calling it.
-  const mathReady = new Promise((resolve) => {
-    if (window.MathJax?.typesetPromise) resolve();
-    else document.getElementById('mathjax-script')?.addEventListener('load', resolve);
-  });
-
-  function typesetMath(el) {
-    mathReady.then(() => MathJax.typesetPromise([el])).catch(() => {});
   }
 
   // ── Prompt state helpers ──────────────────────────────────────────────────

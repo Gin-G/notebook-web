@@ -1,6 +1,6 @@
 ---
 status: active
-progress: 98
+progress: 100
 ---
 
 # Notebook Web
@@ -40,6 +40,6 @@ Each visit gets its own locked-down Kubernetes pod, started from an image CI bui
 - [x] Bring back the Run All, Interrupt and search controls, which vanished when the navbar became its own file
 - [x] Fix notebooks failing to open when the math library was slow to download
 - [x] Say so when a kernel crashes, instead of waiting forever
-- [ ] Support ipywidgets sliders, which the Unidata machine learning lesson needs
+- [x] Support ipywidgets sliders, which the Unidata machine learning lesson needs
 - [x] Check in CI that every published notebook runs without errors, so broken ones are never listed
 - [x] Turn the public site back on: build the session images, make their package public, then enable it in argo-k8s-stuff

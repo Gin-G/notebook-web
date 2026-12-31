@@ -73,6 +73,17 @@ window.KernelClient = (function () {
       this._ws.send(JSON.stringify({ run: cell, id }));
     }
 
+    // ── Use a control ─────────────────────────────────────────────────
+    //
+    // change is { value } or { click: true }. The server checks it.
+
+    sendWidget(widget, change, callbacks = {}) {
+      if (!this.connected) throw new Error('Kernel not connected');
+      const id = uuid4();
+      this._pending.set(id, { callbacks, replied: true });  // these get no reply
+      this._ws.send(JSON.stringify({ widget, id, ...change }));
+    }
+
     // ── Message dispatch ──────────────────────────────────────────────
 
     _onMessage(msg) {
@@ -91,20 +102,29 @@ window.KernelClient = (function () {
             evalue: 'It may have run out of memory. Everything it had loaded is gone, so run the notebook again from the top.',
             traceback: [],
           });
+          window.Widgets?.detach();
+          return;
         }
-        return;
       }
 
-      if (!parentId || !this._pending.has(parentId)) return;
+      if (msgType?.startsWith('comm_')) { window.Widgets?.onComm(msg); return; }
 
-      const { callbacks } = this._pending.get(parentId);
-      const handler = callbacks[msgType];
-      if (handler) handler(msg);
+      const request = this._pending.get(parentId);
+      if (!request) return;
 
-      // execute_reply signals end of execution
+      // Done when the kernel has replied and is idle again. The reply travels
+      // separately and can arrive before the last of the output.
       if (msgType === 'execute_reply') {
-        if (callbacks.onDone) callbacks.onDone(msg);
+        request.replied = true;
+        request.reply = msg;
+      } else if (msgType === 'status') {
+        request.idle = this.kernelStatus === 'idle';
+      } else if (!window.Widgets?.intercept(msg)) {
+        request.callbacks[msgType]?.(msg);
+      }
+      if (request.replied && request.idle) {
         this._pending.delete(parentId);
+        request.callbacks.onDone?.(request.reply ?? null);
       }
     }
 
@@ -113,7 +133,7 @@ window.KernelClient = (function () {
       const waiting = [...this._pending.values()];
       this._pending.clear();
       for (const { callbacks } of waiting) {
-        if (error) callbacks.error?.({ content: error });
+        if (error) callbacks.error?.({ header: { msg_type: 'error' }, content: error });
         callbacks.onDone?.(null);
       }
     }
@@ -121,6 +141,7 @@ window.KernelClient = (function () {
     _onClose(event) {
       this._ws = null;
       this._abandonPending();
+      window.Widgets?.detach();
       this.kernelStatus = 'error';
       if (this.onStatusChange) this.onStatusChange('error');
       if (this.onDisconnect) this.onDisconnect(event);

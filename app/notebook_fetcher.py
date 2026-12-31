@@ -18,6 +18,8 @@ from .config import NotebookEntry, get_config
 
 log = logging.getLogger(__name__)
 
+IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}
+
 
 def _repo_dir(notebook: NotebookEntry, cache_dir: str) -> Path:
     return Path(cache_dir) / (notebook.cacheId or notebook.id) / "repo"
@@ -106,6 +108,17 @@ def get_notebook_json(notebook: NotebookEntry, cache_dir: str) -> Optional[dict]
     if not nb_path.exists():
         return None
     return _read_notebook(nb_path)
+
+
+def image_path(notebook: NotebookEntry, cache_dir: str, path: str) -> Optional[Path]:
+    """An image in the notebook's repo, or None. Nothing else there is served."""
+    root = _repo_dir(notebook, cache_dir).resolve()
+    try:
+        image = (root / path).resolve()  # follows links, which could lead out
+        inside = image.is_relative_to(root) and ".git" not in image.relative_to(root).parts
+        return image if inside and image.suffix.lower() in IMAGE_TYPES and image.is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
 def notebook_commit(notebook: NotebookEntry, cache_dir: str) -> str:

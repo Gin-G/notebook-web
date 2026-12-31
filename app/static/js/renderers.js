@@ -88,7 +88,50 @@ window.Renderers = (function () {
     'text/plain',
   ];
 
+  // Images in the notebook's own repo, which its pages name by relative path.
+  const IMAGE = /\.(png|jpe?g|gif|svg|webp)$/i;
+
+  function repoUrl(address) {
+    const base = window.NB_CONFIG?.filesUrl;
+    if (!base || !address || /^([a-z][a-z0-9+.-]*:|\/|#)/i.test(address)) return null;
+    const url = new URL(address, new URL(base, location.origin));
+    return IMAGE.test(url.pathname) ? url.pathname : null;
+  }
+
+  /** Like innerHTML, but with addresses of the repo's images made to work. */
+  function setHtml(el, html) {
+    const template = document.createElement('template');  // loads nothing yet
+    template.innerHTML = html;
+    for (const [selector, attribute] of [['img[src]', 'src'], ['a[href]', 'href']]) {
+      for (const found of template.content.querySelectorAll(selector)) {
+        const url = repoUrl(found.getAttribute(attribute));
+        if (url) found.setAttribute(attribute, url);
+      }
+    }
+    el.replaceChildren(template.content);
+  }
+
+  // MathJax downloads in the background. Until it's ready, window.MathJax is
+  // only its settings, so wait rather than calling it.
+  let mathReady = null;
+
+  function typesetMath(el) {
+    mathReady ??= new Promise((resolve) => {
+      if (window.MathJax?.typesetPromise) resolve();
+      else document.getElementById('mathjax-script')?.addEventListener('load', resolve);
+    });
+    mathReady.then(() => MathJax.typesetPromise([el])).catch(() => {});
+  }
+
   function renderMimeBundle(data) {
+    const view = window.Widgets && data[Widgets.VIEW];
+    // Saved output names controls that no longer exist; show its text instead.
+    if (view && Widgets.has(view.model_id)) {
+      const el = document.createElement('div');
+      el.className = 'output-item output-widget';
+      el.appendChild(Widgets.render(view.model_id));
+      return el;
+    }
     for (const mime of MIME_PRIORITY) {
       if (data[mime] !== undefined && data[mime] !== null) {
         return renderMime(mime, data[mime]);
@@ -104,7 +147,7 @@ window.Renderers = (function () {
     if (mime === 'text/html') {
       const inner = document.createElement('div');
       inner.className = 'output-html';
-      inner.innerHTML = normaliseText(value);
+      setHtml(inner, normaliseText(value));
       el.appendChild(inner);
 
     } else if (mime === 'image/svg+xml') {
@@ -210,6 +253,47 @@ window.Renderers = (function () {
     return wrap;
   }
 
+  // ── Output areas ───────────────────────────────────────────────────────
+
+  /** Where output messages appear, one after another: a cell, or an Output widget. */
+  class OutputArea {
+    static TYPES = ['stream', 'display_data', 'execute_result', 'error', 'clear_output'];
+    static #areas = new WeakMap();
+
+    constructor(el) {
+      this.el = el;
+      this.clearFirst = false;
+      OutputArea.#areas.set(el, this);
+    }
+
+    /** The cell's area that an element is in. */
+    static around(el) {
+      return OutputArea.#areas.get(el?.closest('.cell-output'));
+    }
+
+    add(msg) {
+      const type = msg.header.msg_type;
+      if (type !== 'clear_output') this.addOutput({ output_type: type, ...msg.content });
+      else if (msg.content.wait) this.clearFirst = true;  // no flicker: when the next one comes
+      else this.el.replaceChildren();
+    }
+
+    addOutput(output) {
+      if (this.clearFirst) this.el.replaceChildren();
+      this.clearFirst = false;
+      const el = renderOutput(output);
+      if (!el) return;
+      if (output.output_type === 'stream') {
+        // One <pre> for consecutive text, rather than one per message.
+        const cls = output.name === 'stderr' ? 'output-stderr' : 'output-stdout';
+        const last = this.el.lastElementChild?.querySelector(`:scope > .${cls}`);
+        if (last) { last.innerHTML += el.querySelector(`.${cls}`).innerHTML; return; }
+      }
+      this.el.appendChild(el);
+      if (['display_data', 'execute_result'].includes(output.output_type)) typesetMath(el);
+    }
+  }
+
   // ── Public API ─────────────────────────────────────────────────────────
 
   return {
@@ -221,5 +305,8 @@ window.Renderers = (function () {
     renderMimeBundle,
     ansiToHtml,
     escHtml,
+    setHtml,
+    typesetMath,
+    OutputArea,
   };
 })();

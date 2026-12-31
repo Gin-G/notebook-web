@@ -50,6 +50,14 @@ If a build fails because the repo's `environment.yml` leaves Python open (`pytho
 
 If a notebook's libraries need a newer CPU than some of your nodes have (the kernel crashes on import), give its entry a `nodeSelector:`, which is added to `sessionDefaults.nodeSelector`.
 
+### Controls
+
+Sliders, number boxes, checkboxes, dropdowns, buttons and the other common `ipywidgets` controls work, `interact` included. Boxes for typing text are shown but switched off, because a notebook might run or look up whatever is typed. Libraries that bring their own controls, such as ipympl or ipyleaflet, aren't supported.
+
+If later cells fail until a visitor has used a control, add `interactive: true` to the notebook's entry. The `Session images` check then only needs the cells up to the first control to work. "Run All" stops at the first error, so visitors see which step is waiting for them.
+
+Images in the notebook's own repo, named by relative path, are shown too.
+
 Until its image exists, launching the notebook shows an error. To use an image you built yourself, set `image:` on the notebook.
 
 ### Environment detection

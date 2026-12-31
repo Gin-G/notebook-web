@@ -6,6 +6,9 @@ Environment images for the notebook repos in a catalog (a chart values file).
     build_session_images.py build REPO REF IMAGE [PYTHON]    build with repo2docker, push
     build_session_images.py check IMAGE PATH...              run the notebooks in an image
 
+In a path starting with "interactive:", cells after the first control may fail:
+they can need a visitor to use it.
+
 CATALOG is a path or an https URL. IMAGE names come from app/images.py, the
 same code the gallery uses to choose what to run.
 """
@@ -40,7 +43,8 @@ def list_images(catalog: str) -> list:
             entry = found.setdefault(session_image(repository, repo, ref), {
                 "repo": repo, "ref": ref, "python": "", "paths": ""})
             entry["python"] = str(nb.get("python") or entry["python"])
-            entry["paths"] = f"{entry['paths']} {shlex.quote(nb['path'])}".strip()
+            path = ("interactive:" if nb.get("interactive") else "") + nb["path"]
+            entry["paths"] = f"{entry['paths']} {shlex.quote(path)}".strip()
     return [{"image": image, **source} for image, source in found.items()]
 
 
@@ -80,16 +84,29 @@ def build(repo: str, ref: str, image: str, python: str = "") -> None:
 CHECK = """
 import pathlib, sys, nbformat
 from nbclient import NotebookClient
+VIEW = "application/vnd.jupyter.widget-view+json"
 files = []
-for path in map(pathlib.Path, sys.argv[1:]):
-    files += sorted(path.rglob("*.ipynb")) if path.is_dir() else [path]
+for arg in sys.argv[1:]:
+    interactive = arg.startswith("interactive:")
+    path = pathlib.Path(arg.removeprefix("interactive:"))
+    files += [(f, interactive) for f in (sorted(path.rglob("*.ipynb")) if path.is_dir() else [path])]
 failed = not files
-for file in files:
+for file, interactive in files:
     if ".ipynb_checkpoints" in file.parts: continue
     try:
-        NotebookClient(nbformat.read(file, 4), timeout=600,
+        nb = nbformat.read(file, 4)
+        NotebookClient(nb, timeout=600, allow_errors=interactive,
                        resources={"metadata": {"path": str(file.parent)}}).execute()
-        print("ok    ", file, flush=True)
+        note = ""
+        for number, cell in enumerate(nb.cells if interactive else []):
+            outputs = cell.get("outputs", [])
+            for output in outputs:
+                if output.output_type == "error":
+                    raise RuntimeError(f"cell {number}, before any control: {output.ename}: {output.evalue}")
+            if any(VIEW in output.get("data", {}) for output in outputs):
+                note = f"(up to its first control, cell {number})"
+                break
+        print("ok    ", file, note, flush=True)
     except Exception as error:
         failed = True
         print("FAILED", file, str(error)[-1500:], sep="\\n", flush=True)

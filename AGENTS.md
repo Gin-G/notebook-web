@@ -19,10 +19,10 @@ Project status, goals and the open to-do list live in [IDEA.md](IDEA.md). The Id
 - `app/kernel_proxy.py` – turns "run cell N" from the browser into a kernel request; streams results back
 - `app/images.py` – session image names, shared by the app and the CI build script
 - `app/notebook_fetcher.py` – clones repos into `cacheDir`, reads notebooks, renders previews
-- `app/templates/`, `app/static/{css,js}/` – UI (`notebook.js`, `kernel.js`, `renderers.js`)
+- `app/templates/`, `app/static/{css,js}/` – UI (`notebook.js`, `kernel.js`, `renderers.js`, `widgets.js`: ipywidgets controls)
 - `chart/` – Helm chart; `chart/values.yaml` is also the notebook catalog and the local-dev config
 - `scripts/build_session_images.py` – lists and builds session images, and checks that the listed notebooks run; run by `session-images.yaml`
-- `tests/` – pytest suite; `test_kernel.py` uses a real Jupyter server
+- `tests/` – pytest suite; `test_kernel.py` uses a real Jupyter server; `test_page.py` also uses Chromium (`playwright install chromium`, or `BROWSER_CHANNEL=chrome` for the installed Chrome)
 
 ## Setup
 
@@ -75,7 +75,7 @@ helm upgrade --install notebook-web ./chart \
 - All runtime settings are pydantic models in `app/config.py` mirroring `chart/values.yaml` keys (camelCase). Add a field in both places.
 - Chart deploys with a non-root, drop-ALL security context; keep the container compatible (uid 1000, writable `/tmp/notebook-cache`).
 - Single uvicorn worker (`--workers 1` in the Dockerfile) and one replica; session state lives in-process.
-- Never let the browser choose what runs. Code, image, repo and paths come from the catalog and the gallery's own clone; `tests/test_kernel.py` guards this.
+- Never let the browser choose what runs. Code, image, repo and paths come from the catalog and the gallery's own clone; `tests/test_kernel.py` guards this. Controls may send only the values listed in `WIDGETS` (`app/kernel_proxy.py`), and never text.
 - Look sessions up through `get_session(id, owner)` only, so nobody can reach another visitor's.
 - Session pods must keep the `notebook-gallery/role: session` label (the NetworkPolicy selects it) and meet the `restricted` Pod Security level.
 - Versions are pinned in `requirements.txt` and for every image; never use `latest`.

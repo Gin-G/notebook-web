@@ -32,6 +32,8 @@ class NotebookEntry(BaseModel):
     description: str = ""
     resources: Optional[Resources] = None
     nodeSelector: Dict[str, str] = {}  # added to sessionDefaults.nodeSelector
+    # Later cells need the visitor to use a control first, so they fail when CI runs them.
+    interactive: bool = False
     id: str = ""
     cacheId: str = ""  # cache directory key; set to parent id for notebooks expanded from a directory
 

@@ -1,5 +1,7 @@
 -r requirements.txt
 httpx==0.29.0
 ipykernel==7.4.0
+ipywidgets==8.1.9
 jupyter-server==2.21.3
+playwright==1.66.1
 pytest==9.2.0

@@ -7,10 +7,10 @@ import os
 import secrets
 from contextlib import asynccontextmanager
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import ChoiceLoader, Environment, FileSystemLoader, select_autoescape
@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from .config import AppConfig, NotebookEntry, load_config
 from .kernel_proxy import proxy_kernel_websocket
-from .notebook_fetcher import get_notebook_json, notebook_digest, notebook_path, render_preview, sync_all
+from .notebook_fetcher import get_notebook_json, image_path, notebook_digest, notebook_path, render_preview, sync_all
 from .session_manager import (
     NotebookChanged,
     NotebookUnavailable,
@@ -129,6 +129,7 @@ async def notebook_page(request: Request, notebook_id: str, preview: int = 0):
             "notebook": {"id": nb.id, "name": nb.name, "tags": nb.tags},
             "theme": config.theme,
             "preview_mode": bool(preview),
+            "files_url": f"/api/notebooks/{nb.id}/files/{quote(nb.path.rpartition('/')[0])}/".replace("//", "/"),
         },
     )
 
@@ -169,6 +170,19 @@ async def notebook_preview(notebook_id: str):
     if not nb_path.exists():
         raise HTTPException(503, "Notebook not yet synced")
     return render_preview(nb_path)
+
+
+@app.get("/api/notebooks/{notebook_id}/files/{path:path}")
+async def notebook_image(notebook_id: str, path: str):
+    """An image in the notebook's repo, for the pages that show it."""
+    nb = _find(notebook_id)
+    image = nb and image_path(nb, config.cacheDir, path)
+    if not image:
+        raise HTTPException(404, "Image not found")
+    # An SVG opened by itself could run scripts as this site.
+    return FileResponse(image, headers={
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "public, max-age=3600"})
 
 
 # ── Session API ───────────────────────────────────────────────────────────────

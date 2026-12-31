@@ -73,6 +73,8 @@ class Session:
     working_dir: str = ""  # the notebook's folder within the repo
     # Code by cell number. The only code this session will ever run.
     code_cells: Dict[int, str] = field(default_factory=dict)
+    # Controls the notebook has made: kind by comm id. The only ones that can be used.
+    widgets: Dict[str, str] = field(default_factory=dict)
     jupyter_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     pod_ip: str = ""
     kernel_id: str = ""
