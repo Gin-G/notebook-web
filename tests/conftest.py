@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 
 import nbformat
 import pytest
+from kubernetes import client as k8s
 import yaml
 from fastapi.testclient import TestClient
 
@@ -74,6 +75,7 @@ class FakeCluster:
         self.waiting_reason = None
 
     def create_namespaced_pod(self, namespace, pod):
+        pod.status = k8s.V1PodStatus(phase="Running")
         self.pods[pod.metadata.name] = pod
         self.created.append(pod)
         if self.jupyter_port:

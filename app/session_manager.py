@@ -354,13 +354,27 @@ class SessionManager:
             await self.delete_session(sid)
         return len(expired)
 
+    async def drop_lost_sessions(self) -> int:
+        """End sessions whose pod is gone or finished, so they stop counting towards the limits."""
+        running = [s for s in self._sessions.values() if s.status == "running"]
+        if not running:
+            return 0
+        pods = await asyncio.to_thread(
+            self._api().list_namespaced_pod, self._ns(),
+            label_selector=f"{SESSION_LABEL}={SESSION_VALUE}")
+        alive = {p.metadata.name for p in pods.items if p.status.phase not in ("Failed", "Succeeded")}
+        lost = [s.session_id for s in running if s.pod_name not in alive]
+        for sid in lost:
+            await self.delete_session(sid)
+        return len(lost)
+
     async def reaper_task(self) -> None:
         while True:
             await asyncio.sleep(60)
             try:
-                n = await self.reap_sessions()
+                n = await self.reap_sessions() + await self.drop_lost_sessions()
                 if n:
-                    log.info("Ended %d idle or expired session(s)", n)
+                    log.info("Ended %d idle, expired or lost session(s)", n)
             except Exception as e:
                 log.error("Reaper error: %s", e)
 

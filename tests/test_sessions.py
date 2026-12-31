@@ -114,6 +114,18 @@ def test_idle_and_expired_sessions_end(gallery, cluster):
     assert reap() == 1 and cluster.pods == {}
 
 
+def test_a_lost_pod_frees_its_slot(gallery, cluster):
+    drop = lambda: gallery().portal.call(main.session_mgr.drop_lost_sessions)
+    for lose in (cluster.pods.clear, lambda: setattr(next(iter(cluster.pods.values())).status, "phase", "Failed")):
+        start(gallery())
+        session = next(iter(main.session_mgr._sessions.values()))
+        assert drop() == 0  # still starting
+        session.status = "running"
+        assert drop() == 0
+        lose()
+        assert drop() == 1 and main.session_mgr._sessions == {}
+
+
 def test_leftover_pods_from_a_previous_run_are_deleted(gallery, cluster):
     start(gallery())
     main.session_mgr._sessions.clear()
