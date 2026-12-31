@@ -95,7 +95,8 @@ for file, interactive in files:
     if ".ipynb_checkpoints" in file.parts: continue
     try:
         nb = nbformat.read(file, 4)
-        NotebookClient(nb, timeout=600, allow_errors=interactive,
+        # The gallery starts python3 too, whatever kernel name the author had.
+        NotebookClient(nb, timeout=600, allow_errors=interactive, kernel_name="python3",
                        resources={"metadata": {"path": str(file.parent)}}).execute()
         note = ""
         for number, cell in enumerate(nb.cells if interactive else []):
